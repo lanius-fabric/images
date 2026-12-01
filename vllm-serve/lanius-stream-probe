@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""Sends one streamed chat request through the public URL and prints
+STREAM-PROBE chunks=N first_chunk_s=X last_chunk_s=Y. Close first and
+last times mean the tunnel buffered the stream."""
+import argparse
+import json
+import time
+import urllib.request
+
+# Long enough to tell buffered from live.
+STREAM_TOKENS = 200
+# A lookup before the tunnel's record exists gets "not found" cached for
+# 60 s (trycloudflare.com's negative TTL), so wait first, then retry long.
+FIRST_LOOKUP_DELAY_SECONDS = 15
+RETRY_SECONDS = 180
+# Seconds before one attempt gives up.
+REQUEST_TIMEOUT_SECONDS = 300
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--url", required=True)
+    p.add_argument("--model", required=True)
+    p.add_argument("--key", required=True)
+    a = p.parse_args()
+    # ignore_eos is a vLLM extension; it fixes the length.
+    body = {"model": a.model, "messages": [{"role": "user", "content": "Count from 1 to 100."}],
+            "max_tokens": STREAM_TOKENS, "ignore_eos": True, "stream": True}
+    time.sleep(FIRST_LOOKUP_DELAY_SECONDS)
+    deadline = time.time() + RETRY_SECONDS
+    while True:
+        started = time.time()
+        first = last = None
+        chunks = 0
+        req = urllib.request.Request(f"{a.url}/v1/chat/completions", json.dumps(body).encode(),
+                                     {"Content-Type": "application/json", "Authorization": f"Bearer {a.key}"})
+        try:
+            with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_SECONDS) as r:
+                for line in r:
+                    if line.startswith(b"data:") and b"[DONE]" not in line:
+                        chunks += 1
+                        first = first or time.time()
+                        last = time.time()
+            break
+        except OSError as e:
+            # Diagnostic only: one quiet line, never a traceback above the READY line.
+            if time.time() > deadline:
+                print(f"STREAM-PROBE skipped: {getattr(e, 'reason', e)}", flush=True)
+                return
+            time.sleep(5)
+    if first is None:
+        print("STREAM-PROBE skipped: no chunks received", flush=True)
+        return
+    print(f"STREAM-PROBE chunks={chunks} first_chunk_s={first - started:.1f} last_chunk_s={last - started:.1f}", flush=True)
+
+
+main()

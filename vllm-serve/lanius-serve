@@ -1,0 +1,141 @@
+#!/bin/sh
+# lanius-serve MODEL [VLLM_ARGS...]
+# Serves MODEL with vLLM behind a Cloudflare quick tunnel and prints one
+# LANIUS-READY line with the public URL, the model name and the API key.
+set -eu
+
+# Loopback only; the tunnel is the way in.
+PORT=8000
+# The first start downloads the weights; tens of GB take a while.
+HEALTH_TIMEOUT_SECONDS="${LANIUS_HEALTH_TIMEOUT:-3600}"
+# A forgotten job bills until it ends; 0 disables the cap.
+MAX_RUNTIME_SECONDS="${LANIUS_MAX_RUNTIME:-14400}"
+# A quick tunnel names itself within seconds; 120 s is slack.
+TUNNEL_TIMEOUT_SECONDS="${LANIUS_TUNNEL_TIMEOUT:-120}"
+# Seconds between liveness checks; higher bills a dead URL longer.
+CHECK_SECONDS=10
+# Lanius sets this and uploads the directory after the run.
+OUT="${LANIUS_OUTPUT_DIR:-/tmp/lanius}"
+
+usage() {
+  cat >&2 <<'EOF'
+usage: lanius-serve MODEL [VLLM_ARGS...]
+
+Put this in the job's startup script, for example:
+
+  exec lanius-serve Qwen/Qwen3.6-35B-A3B-FP8 --max-model-len 131072
+
+Any `vllm serve` flag works except --host, --port and --api-key, which
+lanius-serve sets itself. export VLLM_API_KEY=... for a fixed key, or
+leave it unset and a random key is printed in the LANIUS-READY line.
+EOF
+  exit 2
+}
+
+die() { echo "lanius-serve: $*" >&2; exit 2; }
+
+[ $# -gt 0 ] || usage
+MODEL=$1
+case "$MODEL" in -*) die "the first argument must be the model, got '$MODEL'" ;; esac
+
+for arg in "$@"; do
+  case "$arg" in
+    --host|--host=*|--port|--port=*|--api-key|--api-key=*|--uds|--uds=*)
+      die "$arg is set by lanius-serve; remove it from the script" ;;
+  esac
+done
+
+# vLLM reads VLLM_API_KEY itself; the key stays out of its argument log.
+VLLM_API_KEY="${VLLM_API_KEY:-$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')}"
+export VLLM_API_KEY
+
+mkdir -p "$OUT"
+VLLM_PID= TAIL_PID= CF_PID=
+
+stop_all() {
+  for pid in $CF_PID $TAIL_PID $VLLM_PID; do kill "$pid" 2>/dev/null || true; done
+  [ -z "$VLLM_PID" ] || wait "$VLLM_PID" 2>/dev/null || true
+}
+# PID 1 in a container ignores TERM unless it traps it.
+trap 'stop_all; exit 143' TERM INT
+
+# Returns the HTTP status of GET $1, 000 when unreachable.
+http_status() {
+  python3 - "$@" <<'EOF'
+import sys, urllib.request, urllib.error
+headers = {"Authorization": f"Bearer {sys.argv[2]}"} if len(sys.argv) > 2 else {}
+try:
+    print(urllib.request.urlopen(urllib.request.Request(sys.argv[1], headers=headers), timeout=5).status)
+except urllib.error.HTTPError as e:
+    print(e.code)
+except Exception:
+    print("000")
+EOF
+}
+
+# vLLM's key check skips routes like /invocations; lanius_guard covers all of them.
+PYTHONPATH="/usr/local/lib/lanius${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH
+timeout "$MAX_RUNTIME_SECONDS" vllm serve "$@" --host 127.0.0.1 --port "$PORT" \
+  --middleware lanius_guard.RequireKey > "$OUT/vllm.log" 2>&1 &
+VLLM_PID=$!
+tail -n +1 -F "$OUT/vllm.log" &
+TAIL_PID=$!
+
+waited=0
+until [ "$(http_status "http://127.0.0.1:$PORT/health")" = 200 ]; do
+  kill -0 "$VLLM_PID" 2>/dev/null || { echo "lanius-serve: vllm exited before it was healthy" >&2; stop_all; exit 1; }
+  [ "$waited" -lt "$HEALTH_TIMEOUT_SECONDS" ] || { echo "lanius-serve: vllm not healthy after ${HEALTH_TIMEOUT_SECONDS}s" >&2; stop_all; exit 1; }
+  sleep 5
+  waited=$((waited + 5))
+done
+
+# Never put an open server on a public URL. An unknown path answers 401
+# only if lanius_guard runs; without it vLLM would answer 404.
+for path in /v1/models /lanius-guard-check; do
+  status=$(http_status "http://127.0.0.1:$PORT$path")
+  [ "$status" = 401 ] || { echo "lanius-serve: $path answered $status without a key; refusing to publish" >&2; stop_all; exit 1; }
+done
+
+# The name clients must send; --served-model-name may differ from MODEL.
+SERVED=$(python3 - "http://127.0.0.1:$PORT/v1/models" "$VLLM_API_KEY" <<'EOF'
+import json, sys, urllib.request
+req = urllib.request.Request(sys.argv[1], headers={"Authorization": f"Bearer {sys.argv[2]}"})
+print(json.load(urllib.request.urlopen(req, timeout=10))["data"][0]["id"])
+EOF
+) || { echo "lanius-serve: could not read the served model name" >&2; stop_all; exit 1; }
+
+# vLLM's own lines would push the banner out of view; the full log stays in $OUT.
+kill "$TAIL_PID" 2>/dev/null || true
+TAIL_PID=
+
+cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:$PORT" > "$OUT/cloudflared.log" 2>&1 &
+CF_PID=$!
+waited=0
+URL=
+while :; do
+  # api.trycloudflare.com appears in error lines; it is not the tunnel.
+  URL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' "$OUT/cloudflared.log" | grep -v '^https://api\.' | head -1 || true)
+  [ -z "$URL" ] || break
+  kill -0 "$CF_PID" 2>/dev/null || { echo "lanius-serve: cloudflared exited" >&2; cat "$OUT/cloudflared.log" >&2; stop_all; exit 1; }
+  [ "$waited" -lt "$TUNNEL_TIMEOUT_SECONDS" ] || { echo "lanius-serve: no tunnel url after ${TUNNEL_TIMEOUT_SECONDS}s" >&2; stop_all; exit 1; }
+  sleep 2
+  waited=$((waited + 2))
+done
+
+# Quick tunnels may buffer streams; the probe shows whether this one does.
+lanius-stream-probe --url "$URL" --model "$SERVED" --key "$VLLM_API_KEY" 2>/dev/null || echo "STREAM-PROBE skipped"
+# Printed once and last, so it stays in view.
+echo "LANIUS-READY url=$URL/v1 model=$SERVED key=$VLLM_API_KEY"
+
+while kill -0 "$VLLM_PID" 2>/dev/null; do
+  # A dead tunnel means a dead URL; stop billing.
+  kill -0 "$CF_PID" 2>/dev/null || { echo "lanius-serve: tunnel exited" >&2; stop_all; exit 1; }
+  sleep "$CHECK_SECONDS"
+done
+kill "$CF_PID" 2>/dev/null || true
+# 124 is the runtime cap firing, not a failure.
+rc=0
+wait "$VLLM_PID" || rc=$?
+[ "$rc" -ne 124 ] || { echo "lanius-serve: stopped after LANIUS_MAX_RUNTIME=${MAX_RUNTIME_SECONDS}s"; rc=0; }
+exit "$rc"
