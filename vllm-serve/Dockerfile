@@ -2,8 +2,9 @@
 # Describes the image; build.sh assembles the same layer with crane.
 # Change both together.
 
-# Newest stable on 2026-11-24; Qwen3.6 needs 0.19+.
-FROM vllm/vllm-openai:v0.34.0
+# vLLM's dedicated Qwen4 build (recipe, 2026-12-04); v0.34.0 cannot run Qwen4.
+# Pinned by digest: the tag moves, and its build commit f247de72 is not public.
+FROM vllm/vllm-openai:qwen4@sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286
 
 # Newest release on 2026-11-24; amd64 binary, checksum from its GitHub release.
 ARG CLOUDFLARED_VERSION=2026.11.2
@@ -20,7 +21,7 @@ ENV VLLM_NO_USAGE_STATS=1
 
 # Replaces vLLM's own version, URL and revision labels, which would
 # otherwise describe this image as a vLLM release.
-ARG VERSION=0.1
+ARG VERSION=0.2
 ARG REVISION=unknown
 LABEL org.opencontainers.image.source=https://github.com/lanius-fabric/images \
       org.opencontainers.image.url=https://github.com/lanius-fabric/images \

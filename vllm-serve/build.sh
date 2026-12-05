@@ -4,7 +4,7 @@
 set -eu
 
 # Same base as the Dockerfile; change both together.
-BASE=vllm/vllm-openai:v0.34.0
+BASE=vllm/vllm-openai:qwen4@sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286
 # Same pin as the Dockerfile; change both together.
 CLOUDFLARED_VERSION=2026.11.2
 # From the GitHub release of that version, 2026-11-26.
@@ -13,7 +13,7 @@ CLOUDFLARED_SHA256=56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb
 PLATFORM=linux/amd64
 # Links the package to this repo on GitHub.
 SOURCE=https://github.com/lanius-fabric/images
-IMAGE="${1:-ghcr.io/lanius-fabric/vllm-serve:0.1}"
+IMAGE="${1:-ghcr.io/lanius-fabric/vllm-serve:0.2}"
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 # The label names the commit the image was built from; uncommitted
