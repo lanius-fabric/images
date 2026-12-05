@@ -103,6 +103,8 @@ With an empty script, the image's entrypoint is `lanius-serve`, and the job's co
 
 `vllm-serve/build.sh [IMAGE]` builds `0.2`. It appends one layer (`cloudflared`, `lanius-serve`, `lanius-stream-probe`, `lanius_guard.py`) to the vLLM base image inside the registry with [crane](https://github.com/google/go-containerregistry/tree/main/cmd/crane). No Docker daemon, no local copy of the ~10 GB base. It needs `crane`, and `gh` logged in with `write:packages`. The `Dockerfile` describes the same image. Change both together. Commit before building: the image's revision label names the commit. `0.1` was built from commit `3cb281c` on `vllm/vllm-openai:v0.34.0` and stays as it is.
 
+A home connection can be too slow for the base image's multi-GB layers. Then run the **build** workflow under Actions instead: pick the branch, optionally an image name, and it runs `build.sh` on a GitHub runner.
+
 ## License
 
 [MIT](LICENSE). The images also contain vLLM and cloudflared, both under the Apache License 2.0.

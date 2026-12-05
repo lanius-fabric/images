@@ -46,7 +46,8 @@ tar -tvf "$WORK/overlay.tar"
 # The token stays in the temp dir, removed on exit.
 export DOCKER_CONFIG="$WORK/auth"
 mkdir -p "$DOCKER_CONFIG"
-gh auth token | crane auth login ghcr.io -u "$(gh api user --jq .login)" --password-stdin
+# In GitHub Actions the workflow token cannot read /user; GITHUB_ACTOR names the login.
+printf '%s' "${GH_TOKEN:-$(gh auth token)}" | crane auth login ghcr.io -u "${GITHUB_ACTOR:-$(gh api user --jq .login)}" --password-stdin
 
 # Blobs stream registry to registry; little disk is used.
 crane append --platform "$PLATFORM" -b "$BASE" -f "$WORK/overlay.tar" -t "$IMAGE"
