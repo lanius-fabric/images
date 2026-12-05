@@ -12,7 +12,14 @@ Container images for Lanius Fabric GPU jobs. You pick an image, paste a startup 
 
 ![Workload page, Image field](docs/img/1-image.png)
 
-**2. Paste the startup script, then Save.** Ready-made scripts are in [`templates/`](templates/), one per model and GPU size. Paste the whole file under **Script**, comments included. The smallest possible script is one line:
+**2. Paste the startup script, then Save.** Ready-made scripts are in [`templates/`](templates/), one per model and GPU size. Each names the image it needs:
+
+| Template | Image | GPU |
+|---|---|---|
+| [`qwen3.6-35b-a3b-fp8-48gb.sh`](templates/qwen3.6-35b-a3b-fp8-48gb.sh) | `vllm-serve:0.1` | 48 GB, e.g. L40S |
+| [`qwen4-35b-a3b-mxfp4-48gb.sh`](templates/qwen4-35b-a3b-mxfp4-48gb.sh) | `vllm-serve:0.2` | 48 GB, e.g. L40S |
+
+`0.2` is built on vLLM's dedicated Qwen4 image, because no vLLM release runs Qwen4 yet. Paste the whole file under **Script**, comments included. The smallest possible script is one line:
 
 ```sh
 exec lanius-serve Qwen/Qwen3.6-35B-A3B-FP8 --max-model-len 65536
@@ -94,7 +101,7 @@ With an empty script, the image's entrypoint is `lanius-serve`, and the job's co
 
 ### Build
 
-`vllm-serve/build.sh [IMAGE]` appends one layer (`cloudflared`, `lanius-serve`, `lanius-stream-probe`, `lanius_guard.py`) to the vLLM base image inside the registry with [crane](https://github.com/google/go-containerregistry/tree/main/cmd/crane). No Docker daemon, no local copy of the ~10 GB base. It needs `crane`, and `gh` logged in with `write:packages`. The `Dockerfile` describes the same image. Change both together. Commit before building: the image's revision label names the commit.
+`vllm-serve/build.sh [IMAGE]` builds `0.2`. It appends one layer (`cloudflared`, `lanius-serve`, `lanius-stream-probe`, `lanius_guard.py`) to the vLLM base image inside the registry with [crane](https://github.com/google/go-containerregistry/tree/main/cmd/crane). No Docker daemon, no local copy of the ~10 GB base. It needs `crane`, and `gh` logged in with `write:packages`. The `Dockerfile` describes the same image. Change both together. Commit before building: the image's revision label names the commit. `0.1` was built from commit `3cb281c` on `vllm/vllm-openai:v0.34.0` and stays as it is.
 
 ## License
 
