@@ -1,0 +1,43 @@
+# Mistral 5 Nano (95B total, 7B active, MXFP4) on one 96 GB GPU,
+# e.g. RTX PRO 6000 Blackwell.
+# Image: ghcr.io/lanius-fabric/vllm-serve-mistral5:0.1
+# Paste into the job's startup script. The log ends with
+#   LANIUS-READY url=https://....trycloudflare.com/v1 model=... key=...
+# Point any OpenAI-compatible client at url, with key as the API key.
+#
+# Preview model on a preview vLLM fork; see the README before relying on it.
+# The weights' license restricts serving the model as a paid service and
+# use by companies with over $1B revenue; read it on the model page.
+#
+# Needs about 100 GB free disk: the image unpacks to roughly 30 GB and
+# every run downloads 63 GB of weights again.
+#
+# Uncomment for a fixed key; it is stored with the job in plain text.
+# export VLLM_API_KEY=change-me
+#
+# Reported on an RTX PRO 6000 with the same vLLM code: weights 59.1 GiB,
+# KV pool about 3.7M tokens at these settings, so many full-length
+# requests fit at once.
+#
+# What the flags do:
+#   --revision                the checkpoint this image was made for
+#   --tokenizer-mode/--config-format/--load-format
+#                             Mistral's own format; the repo has no config.json
+#   --max-model-len           longest single request; the model takes 1048576
+#   --gpu-memory-utilization  higher risks out-of-memory at start
+#   --speculative-config      MTP draft tokens, as on the model card
+#   --reasoning-parser        puts the reasoning in its own field
+#   --tool-call-parser        enables tool calls
+#
+# Clients: send temperature 1.0, top_p 1.0 and min_p 0.005, as the model
+# card says, and reasoning_effort low, high (default) or max.
+exec lanius-serve mistralai/NemoChonk-Nano-95B-A7B-Preview \
+  --revision 8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07 \
+  --tokenizer-mode mistral \
+  --config-format mistral \
+  --load-format mistral \
+  --max-model-len 262144 \
+  --gpu-memory-utilization 0.92 \
+  --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
+  --reasoning-parser mistral \
+  --enable-auto-tool-choice --tool-call-parser mistral
