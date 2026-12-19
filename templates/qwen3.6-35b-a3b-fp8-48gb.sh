@@ -23,10 +23,11 @@
 exec lanius-serve Qwen/Qwen3.6-35B-A3B-FP8 \
   --max-model-len 131072 \
   --max-num-seqs 8 \
-  --gpu-memory-utilization 0.92 \
+  --gpu-memory-utilization 0.98 \
   --kv-cache-dtype fp8 \
   --language-model-only \
   --reasoning-parser qwen3 \
   --enable-auto-tool-choice --tool-call-parser qwen3_coder \
   --no-enable-prefix-caching \
-  --speculative-config '{"method":"qwen3_next_mtp","num_speculative_tokens":2}'
+  --speculative-config '{"method":"qwen3_next_mtp","num_speculative_tokens":2}' \
+  --max-num-batched-tokens 8192

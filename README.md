@@ -97,6 +97,8 @@ With an empty script, the image's entrypoint is `lanius-serve`, and the job's co
 
 `vllm-serve/build.sh [IMAGE]` appends one layer (`cloudflared`, `lanius-serve`, `lanius-stream-probe`, `lanius_guard.py`) to the vLLM base image inside the registry with [crane](https://github.com/google/go-containerregistry/tree/main/cmd/crane). No Docker daemon, no local copy of the ~10 GB base. It needs `crane`, and `gh` logged in with `write:packages`. The `Dockerfile` describes the same image. Change both together. Commit before building: the image's revision label names the commit.
 
+A home connection can be too slow for the base image's multi-GB layers. Then run the **build** workflow under Actions instead: pick the branch, optionally an image name, and it runs `build.sh` on a GitHub runner.
+
 ## vllm-serve-mistral5
 
 `ghcr.io/lanius-fabric/vllm-serve-mistral5:0.1` serves Mistral 5 Nano (mistralai/NemoChonk-Nano-95B-A7B-Preview) on one 96 GB GPU such as the RTX PRO 6000 Blackwell. It works like vllm-serve: same `lanius-serve` helper, same API key, settings and `LANIUS-READY` line. Use it with [`templates/mistral-5-nano-96gb.sh`](templates/mistral-5-nano-96gb.sh) and pick an RTX PRO 6000 ×1 on the map.
@@ -116,7 +118,7 @@ The fork changes only Python files. So the image is vLLM's nightly build at the 
 
 ### Build
 
-`vllm-serve-mistral5/build.sh [IMAGE]` works like the vllm-serve build: no Docker daemon, needs `crane`, `git`, and `gh` with `write:packages`. It takes the shared helpers from `vllm-serve/`, so a change there reaches both images on their next build. The `Dockerfile` describes the same image; build it from the repo root with `docker build -f vllm-serve-mistral5/Dockerfile .`.
+`vllm-serve-mistral5/build.sh [IMAGE]` works like the vllm-serve build: no Docker daemon, needs `crane`, `git`, and `gh` with `write:packages`. It takes the shared helpers from `vllm-serve/`, so a change there reaches both images on their next build. The `Dockerfile` describes the same image; build it from the repo root with `docker build -f vllm-serve-mistral5/Dockerfile .`. The **build** workflow builds this image too: pick `vllm-serve-mistral5` as its target.
 
 ## License
 

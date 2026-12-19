@@ -1,0 +1,32 @@
+# Runs an image's build.sh on a GitHub runner.
+# Home uploads of the multi-GB base layers time out.
+name: build
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Image directory whose build.sh runs
+        type: choice
+        options:
+          - vllm-serve
+          - vllm-serve-mistral5
+        default: vllm-serve
+      image:
+        description: Image to push; empty uses build.sh's default
+        required: false
+permissions:
+  contents: read
+  packages: write
+jobs:
+  build:
+    # build.sh uses macOS tar and shasum flags.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install crane
+      # Inputs go through env, so their text is never parsed as shell.
+      - run: sh "$TARGET/build.sh" ${IMAGE:+"$IMAGE"}
+        env:
+          TARGET: ${{ inputs.target }}
+          IMAGE: ${{ inputs.image }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
