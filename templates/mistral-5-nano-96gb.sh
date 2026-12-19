@@ -15,12 +15,27 @@
 # Uncomment for a fixed key; it is stored with the job in plain text.
 # export VLLM_API_KEY=change-me
 #
-# Reported on an RTX PRO 6000 with the same vLLM code: weights 59.1 GiB,
-# KV pool about 3.7M tokens at these settings, so many full-length
-# requests fit at once.
+# Measured on a spot RTX PRO 6000, Verda FIN-02 (2026-12-19): weights
+# 59.1 GiB, KV pool 3,102,670 tokens, so 11.8 requests of the full
+# 262,144 tokens fit at once. Ready ~9 min after launch, about 94 tokens/s
+# for one request through the tunnel.
+#
+# The fork reads the checkpoint's tensor names before vLLM downloads
+# anything, and only from a local directory, so the script downloads first.
+# REVISION is the checkpoint this image was made for.
+MODEL=mistralai/NemoChonk-Nano-95B-A7B-Preview
+REVISION=8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07
+WEIGHTS=/root/mistral-5-nano
+echo "downloading $MODEL@$REVISION (63 GB)"
+HF_HUB_DISABLE_PROGRESS_BARS=1 python3 -c '
+import sys
+from huggingface_hub import snapshot_download
+snapshot_download(sys.argv[1], revision=sys.argv[2], local_dir=sys.argv[3])
+' "$MODEL" "$REVISION" "$WEIGHTS" || exit 1
+echo "downloaded to $WEIGHTS"
 #
 # What the flags do:
-#   --revision                the checkpoint this image was made for
+#   --served-model-name       the name clients send, instead of the path
 #   --tokenizer-mode/--config-format/--load-format
 #                             Mistral's own format; the repo has no config.json
 #   --max-model-len           longest single request; the model takes 1048576
@@ -31,8 +46,8 @@
 #
 # Clients: send temperature 1.0, top_p 1.0 and min_p 0.005, as the model
 # card says, and reasoning_effort low, high (default) or max.
-exec lanius-serve mistralai/NemoChonk-Nano-95B-A7B-Preview \
-  --revision 8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07 \
+exec lanius-serve "$WEIGHTS" \
+  --served-model-name "$MODEL" \
   --tokenizer-mode mistral \
   --config-format mistral \
   --load-format mistral \
