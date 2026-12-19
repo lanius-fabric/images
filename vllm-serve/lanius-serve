@@ -49,12 +49,18 @@ done
 VLLM_API_KEY="${VLLM_API_KEY:-$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')}"
 export VLLM_API_KEY
 
-# An image built on a newer CUDA than the host driver fails at the first
+# An image built on a newer CUDA than the host driver may fail at the first
 # CUDA call. vLLM can load the image's forward-compat libraries instead, but
-# with a newer driver those libraries would downgrade it, so decide here.
-# The vLLM image sets the variable to 0; without compat an older driver
-# fails anyway, so 0 is not treated as a choice.
-if [ "${VLLM_ENABLE_CUDA_COMPATIBILITY:-0}" = 0 ]; then
+# with a newer driver those libraries would downgrade it, and cards without
+# forward-compat support fail with them (error 803). auto turns them on only
+# for an older driver; 0 and 1 force the choice.
+case "${LANIUS_CUDA_COMPAT:-auto}" in
+  0) VLLM_ENABLE_CUDA_COMPATIBILITY=0; export VLLM_ENABLE_CUDA_COMPATIBILITY ;;
+  1) VLLM_ENABLE_CUDA_COMPATIBILITY=1; export VLLM_ENABLE_CUDA_COMPATIBILITY ;;
+  auto) ;;
+  *) die "LANIUS_CUDA_COMPAT must be auto, 0 or 1, got '$LANIUS_CUDA_COMPAT'" ;;
+esac
+if [ "${LANIUS_CUDA_COMPAT:-auto}" = auto ]; then
   if python3 - <<'EOF'
 import ctypes, os, sys
 try:
@@ -67,7 +73,7 @@ print(f"lanius-serve: driver supports CUDA {v.value // 1000}.{v.value % 1000 // 
 sys.exit(0 if v.value < major * 1000 + minor * 10 else 1)
 EOF
   then
-    echo "lanius-serve: driver is older than the image's CUDA; VLLM_ENABLE_CUDA_COMPATIBILITY=1" >&2
+    echo "lanius-serve: driver is older than the image's CUDA; VLLM_ENABLE_CUDA_COMPATIBILITY=1 (LANIUS_CUDA_COMPAT=0 turns this off)" >&2
     VLLM_ENABLE_CUDA_COMPATIBILITY=1
     export VLLM_ENABLE_CUDA_COMPATIBILITY
   fi

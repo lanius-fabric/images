@@ -73,6 +73,7 @@ Gated models need a Hugging Face token: `export HF_TOKEN=...`. It is stored in p
 | `LANIUS_HEALTH_TIMEOUT` | `3600` | Seconds for download and load before giving up |
 | `LANIUS_MAX_RUNTIME` | `14400` | Seconds until the server stops itself; `0` disables the cap |
 | `LANIUS_TUNNEL_TIMEOUT` | `120` | Seconds to wait for the tunnel URL |
+| `LANIUS_CUDA_COMPAT` | `auto` | CUDA forward compatibility: `auto` turns it on only when the driver is older than the image's CUDA; `0` off, `1` on |
 
 The runtime cap is on by default because a forgotten job keeps billing. Hitting it ends the job as a success.
 
@@ -110,7 +111,7 @@ The fork changes only Python files. So the image is vLLM's nightly build at the 
 
 - The weights' license limits serving the model as a paid service and use by companies with over $1B yearly revenue. Read it on the [model page](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview).
 - The machine needs about 100 GB free disk for the image and 63 GB of weights.
-- The image is built on CUDA 13.2. On an older driver, `lanius-serve` turns on vLLM's CUDA forward compatibility and logs a line saying so.
+- The image is built on CUDA 13.2. On an older driver, `lanius-serve` turns on vLLM's CUDA forward compatibility and logs a line saying so; `LANIUS_CUDA_COMPAT=0` turns that off if the card then fails with error 803. Some older drivers make the container fail before the script runs, with `unsatisfied condition: cuda>=13.2`; such a machine cannot run this image.
 - Clients should send `temperature` 1.0, `top_p` 1.0 and `min_p` 0.005, as the model card says. `reasoning_effort` takes `low`, `high` (default) or `max`.
 
 ### Build
