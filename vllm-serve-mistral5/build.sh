@@ -27,13 +27,13 @@ OLD_MISTRAL_COMMON_DIST_INFO=mistral_common-1.13.1.dist-info
 SITE=usr/local/lib/python3.14/dist-packages
 PYC_TAG=cpython-314
 # Same pin as ../vllm-serve; change all of them together.
-CLOUDFLARED_VERSION=2026.11.2
-CLOUDFLARED_SHA256=56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf
+CADDY_VERSION=2.11.9
+CADDY_SHA256=5b8cb7faf8726a2028ad96a66e54e6e81e8f361bc6175e5d22bbd997cc5177fb
 # Lanius GPU machines are x86.
 PLATFORM=linux/amd64
 # Links the package to this repo on GitHub.
 SOURCE=https://github.com/lanius-fabric/images
-IMAGE="${1:-ghcr.io/lanius-fabric/vllm-serve-mistral5:0.1}"
+IMAGE="${1:-ghcr.io/lanius-fabric/vllm-serve-mistral5:0.2}"
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 HELPERS="$HERE/../vllm-serve"
@@ -80,24 +80,24 @@ unzip -q "$WORK/mistral_common.whl" -d "$ROOT/$SITE"
 # --- Lanius helpers, as in ../vllm-serve --------------------------------
 BIN="$ROOT/usr/local/bin"
 mkdir -p "$BIN"
-curl -fsSL -o "$BIN/cloudflared" \
-  "https://github.com/cloudflare/cloudflared/releases/download/$CLOUDFLARED_VERSION/cloudflared-linux-amd64"
-echo "$CLOUDFLARED_SHA256  $BIN/cloudflared" | shasum -a 256 -c -
-cp "$HELPERS/lanius-serve" "$HELPERS/lanius-stream-probe" "$BIN/"
+curl -fsSL -o "$WORK/caddy.tar.gz" \
+  "https://github.com/caddyserver/caddy/releases/download/v$CADDY_VERSION/caddy_${CADDY_VERSION}_linux_amd64.tar.gz"
+echo "$CADDY_SHA256  $WORK/caddy.tar.gz" | shasum -a 256 -c -
+tar -xzf "$WORK/caddy.tar.gz" -C "$BIN" caddy
+cp "$HELPERS/lanius-serve" "$BIN/"
 LIB="$ROOT/usr/local/lib/lanius"
 mkdir -p "$LIB"
 cp "$HELPERS/lanius_guard.py" "$LIB/"
 
 find "$ROOT" -type d -exec chmod 0755 {} +
 find "$ROOT" -type f -exec chmod 0644 {} +
-chmod 0755 "$BIN/cloudflared" "$BIN/lanius-serve" "$BIN/lanius-stream-probe"
+chmod 0755 "$BIN/caddy" "$BIN/lanius-serve"
 
 # Entries are listed one by one, so base directories above the overlay keep
 # their metadata; everything below dist-packages is replaced or new.
 (cd "$ROOT" && {
-  echo usr/local/bin/cloudflared
+  echo usr/local/bin/caddy
   echo usr/local/bin/lanius-serve
-  echo usr/local/bin/lanius-stream-probe
   echo usr/local/lib/lanius
   echo usr/local/lib/lanius/lanius_guard.py
   find "$SITE" -mindepth 1 | sort

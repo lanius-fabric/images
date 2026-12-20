@@ -1,7 +1,7 @@
 # Qwen3.6-35B-A3B (FP8) on one 48 GB GPU, e.g. L40S.
-# Image: ghcr.io/lanius-fabric/vllm-serve:0.1
+# Image: ghcr.io/lanius-fabric/vllm-serve:0.2
 # Paste into the job's startup script. The log ends with
-#   LANIUS-READY url=https://....trycloudflare.com/v1 model=... key=...
+#   LANIUS-READY url=https://<machine ip>/v1 model=... key=...
 # Point any OpenAI-compatible client at url, with key as the API key.
 #
 # Needs about 70 GB free disk: the image unpacks to roughly 20 GB and
