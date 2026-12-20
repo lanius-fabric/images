@@ -6,14 +6,14 @@ set -eu
 # Same base as the Dockerfile; change both together.
 BASE=vllm/vllm-openai:v0.34.0
 # Same pin as the Dockerfile; change both together.
-CLOUDFLARED_VERSION=2026.11.2
-# From the GitHub release of that version, 2026-11-26.
-CLOUDFLARED_SHA256=56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf
+CADDY_VERSION=2.11.9
+# GitHub release digest of the linux_amd64 tarball, 2026-12-19.
+CADDY_SHA256=5b8cb7faf8726a2028ad96a66e54e6e81e8f361bc6175e5d22bbd997cc5177fb
 # Lanius GPU machines are x86.
 PLATFORM=linux/amd64
 # Links the package to this repo on GitHub.
 SOURCE=https://github.com/lanius-fabric/images
-IMAGE="${1:-ghcr.io/lanius-fabric/vllm-serve:0.1}"
+IMAGE="${1:-ghcr.io/lanius-fabric/vllm-serve:0.2}"
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 # The label names the commit the image was built from; uncommitted
@@ -25,11 +25,12 @@ trap 'rm -rf "$WORK"' EXIT
 
 BIN="$WORK/root/usr/local/bin"
 mkdir -p "$BIN"
-curl -fsSL -o "$BIN/cloudflared" \
-  "https://github.com/cloudflare/cloudflared/releases/download/$CLOUDFLARED_VERSION/cloudflared-linux-amd64"
-echo "$CLOUDFLARED_SHA256  $BIN/cloudflared" | shasum -a 256 -c -
-cp "$HERE/lanius-serve" "$HERE/lanius-stream-probe" "$BIN/"
-chmod 0755 "$BIN/cloudflared" "$BIN/lanius-serve" "$BIN/lanius-stream-probe"
+curl -fsSL -o "$WORK/caddy.tar.gz" \
+  "https://github.com/caddyserver/caddy/releases/download/v$CADDY_VERSION/caddy_${CADDY_VERSION}_linux_amd64.tar.gz"
+echo "$CADDY_SHA256  $WORK/caddy.tar.gz" | shasum -a 256 -c -
+tar -xzf "$WORK/caddy.tar.gz" -C "$BIN" caddy
+cp "$HERE/lanius-serve" "$BIN/"
+chmod 0755 "$BIN/caddy" "$BIN/lanius-serve"
 LIB="$WORK/root/usr/local/lib/lanius"
 mkdir -p "$LIB"
 cp "$HERE/lanius_guard.py" "$LIB/"
@@ -39,7 +40,7 @@ chmod 0644 "$LIB/lanius_guard.py"
 # usr/local/lib/lanius is new and gets its own entry.
 COPYFILE_DISABLE=1 tar --no-recursion --no-xattrs --no-mac-metadata --uid 0 --gid 0 --uname root --gname root \
   -C "$WORK/root" -cf "$WORK/overlay.tar" \
-  usr/local/bin/cloudflared usr/local/bin/lanius-serve usr/local/bin/lanius-stream-probe \
+  usr/local/bin/caddy usr/local/bin/lanius-serve \
   usr/local/lib/lanius usr/local/lib/lanius/lanius_guard.py
 tar -tvf "$WORK/overlay.tar"
 

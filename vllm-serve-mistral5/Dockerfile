@@ -19,6 +19,14 @@ RUN git init -q . \
  && git diff --no-renames --name-only --diff-filter=M "$BASE_COMMIT" "$FORK_COMMIT" -- 'vllm/*.py' \
     | sed -E 's#(.*)/([^/]*)\.py$#\1/__pycache__/\2.cpython-314.pyc#' > /overlay/stale-pyc
 
+# Newest release on 2026-12-19; Go builds it static. Checksum: GitHub release digest.
+FROM alpine:3.20 AS caddy
+ARG CADDY_VERSION=2.11.9
+ADD --checksum=sha256:5b8cb7faf8726a2028ad96a66e54e6e81e8f361bc6175e5d22bbd997cc5177fb \
+    https://github.com/caddyserver/caddy/releases/download/v${CADDY_VERSION}/caddy_${CADDY_VERSION}_linux_amd64.tar.gz \
+    /caddy.tar.gz
+RUN tar -xzf /caddy.tar.gz -C / caddy
+
 # vLLM nightly at 5443de9e, the fork's upstream base; by digest, because
 # nightly tags get pruned.
 FROM vllm/vllm-openai@sha256:8a376df9b113c25d051026706c235a1f1ed68a25336945b176cb1b8bf1e039fc
@@ -32,15 +40,12 @@ RUN cd /usr/local/lib/python3.14/dist-packages \
  && uv pip install --system --no-deps \
     'mistral_common @ https://files.pythonhosted.org/packages/41/6d/76733c51da0c8a500041c6b8b1dfa68c79cbec67246db08297d539b6cbed/mistral_common-2.0.0rc1-py3-none-any.whl#sha256=84121c13c9458ab14a269df717583ebf7da3266c8409d0154efb6aaf2d89e634'
 
-# Newest release on 2026-11-24; amd64 binary, checksum from its GitHub release.
-ARG CLOUDFLARED_VERSION=2026.11.2
-ADD --chmod=0755 --checksum=sha256:56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf \
-    https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-amd64 \
-    /usr/local/bin/cloudflared
+# Terminates TLS on the machine's public IP; replaces the Cloudflare tunnel.
+COPY --from=caddy --chmod=0755 /caddy /usr/local/bin/caddy
 
 # The helpers are shared with vllm-serve; build with the repo root as context:
 #   docker build -f vllm-serve-mistral5/Dockerfile .
-COPY --chmod=0755 vllm-serve/lanius-serve vllm-serve/lanius-stream-probe /usr/local/bin/
+COPY --chmod=0755 vllm-serve/lanius-serve /usr/local/bin/
 # On PYTHONPATH only for vLLM, set by lanius-serve.
 COPY --chmod=0644 vllm-serve/lanius_guard.py /usr/local/lib/lanius/
 
@@ -49,7 +54,7 @@ ENV VLLM_NO_USAGE_STATS=1
 
 # Replaces vLLM's own version, URL and revision labels, which would
 # otherwise describe this image as a vLLM release.
-ARG VERSION=0.1
+ARG VERSION=0.2
 ARG REVISION=unknown
 LABEL org.opencontainers.image.source=https://github.com/lanius-fabric/images \
       org.opencontainers.image.url=https://github.com/lanius-fabric/images \

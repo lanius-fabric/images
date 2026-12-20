@@ -2,16 +2,21 @@
 # Describes the image; build.sh assembles the same layer with crane.
 # Change both together.
 
+# Newest release on 2026-12-19; Go builds it static. Checksum: GitHub release digest.
+FROM alpine:3.20 AS caddy
+ARG CADDY_VERSION=2.11.9
+ADD --checksum=sha256:5b8cb7faf8726a2028ad96a66e54e6e81e8f361bc6175e5d22bbd997cc5177fb \
+    https://github.com/caddyserver/caddy/releases/download/v${CADDY_VERSION}/caddy_${CADDY_VERSION}_linux_amd64.tar.gz \
+    /caddy.tar.gz
+RUN tar -xzf /caddy.tar.gz -C / caddy
+
 # Newest stable on 2026-11-24; Qwen3.6 needs 0.19+.
 FROM vllm/vllm-openai:v0.34.0
 
-# Newest release on 2026-11-24; amd64 binary, checksum from its GitHub release.
-ARG CLOUDFLARED_VERSION=2026.11.2
-ADD --chmod=0755 --checksum=sha256:56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf \
-    https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-amd64 \
-    /usr/local/bin/cloudflared
+# Terminates TLS on the machine's public IP; replaces the Cloudflare tunnel.
+COPY --from=caddy --chmod=0755 /caddy /usr/local/bin/caddy
 
-COPY --chmod=0755 lanius-serve lanius-stream-probe /usr/local/bin/
+COPY --chmod=0755 lanius-serve /usr/local/bin/
 # On PYTHONPATH only for vLLM, set by lanius-serve.
 COPY --chmod=0644 lanius_guard.py /usr/local/lib/lanius/
 
@@ -20,7 +25,7 @@ ENV VLLM_NO_USAGE_STATS=1
 
 # Replaces vLLM's own version, URL and revision labels, which would
 # otherwise describe this image as a vLLM release.
-ARG VERSION=0.1
+ARG VERSION=0.2
 ARG REVISION=unknown
 LABEL org.opencontainers.image.source=https://github.com/lanius-fabric/images \
       org.opencontainers.image.url=https://github.com/lanius-fabric/images \

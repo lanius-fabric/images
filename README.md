@@ -4,11 +4,11 @@ Container images for Lanius Fabric GPU jobs. You pick an image, paste a startup 
 
 ## vllm-serve
 
-`ghcr.io/lanius-fabric/vllm-serve:0.1` serves any Hugging Face model with [vLLM](https://docs.vllm.ai) behind a public Cloudflare quick tunnel. It is vLLM's official image plus `cloudflared` and one helper, `lanius-serve`.
+`ghcr.io/lanius-fabric/vllm-serve:0.2` serves any Hugging Face model with [vLLM](https://docs.vllm.ai) on the GPU machine's own public IP, over HTTPS. It is vLLM's official image plus [Caddy](https://caddyserver.com) and one helper, `lanius-serve`. Prompts and answers go straight between your client and the machine; no tunnel or relay sits in between.
 
 ### Use it
 
-**1. Set the image.** Open [Workload](https://lanius-fabric.com/#/workload) and enter `ghcr.io/lanius-fabric/vllm-serve:0.1` under **Image**.
+**1. Set the image.** Open [Workload](https://lanius-fabric.com/#/workload) and enter `ghcr.io/lanius-fabric/vllm-serve:0.2` under **Image**.
 
 ![Workload page, Image field](docs/img/1-image.png)
 
@@ -31,7 +31,7 @@ exec lanius-serve Qwen/Qwen3.6-35B-A3B-FP8 --max-model-len 65536
 **5. Read the URL and key from the job log.** The machine pulls the image and the weights (tens of GB), vLLM starts, and the job log ends with one line (about 10 minutes for the Qwen template on an L40S):
 
 ```
-LANIUS-READY url=https://<random>.trycloudflare.com/v1 model=Qwen/Qwen3.6-35B-A3B-FP8 key=<api key>
+LANIUS-READY url=https://<machine ip>/v1 model=Qwen/Qwen3.6-35B-A3B-FP8 key=<api key>
 ```
 
 ![Job page, LANIUS-READY line in the log](docs/img/5-ready.png)
@@ -39,7 +39,7 @@ LANIUS-READY url=https://<random>.trycloudflare.com/v1 model=Qwen/Qwen3.6-35B-A3
 **6. Connect a client.** Any OpenAI-compatible client works, with `url` as the base URL, `key` as the API key and `model` as the model name:
 
 ```sh
-curl https://<random>.trycloudflare.com/v1/chat/completions \
+curl https://<machine ip>/v1/chat/completions \
   -H "Authorization: Bearer <api key>" -H "Content-Type: application/json" \
   -d '{"model": "Qwen/Qwen3.6-35B-A3B-FP8", "messages": [{"role": "user", "content": "Hello"}]}'
 ```
@@ -58,7 +58,7 @@ If you set `--served-model-name`, that name is what the `LANIUS-READY` line show
 
 The URL is public, and the GPU bills by the hour. The key keeps strangers from using it, and every request must send `Authorization: Bearer <key>`. Only `/health` and CORS preflights (`OPTIONS`) answer without it.
 
-vLLM's own `--api-key` check covers only paths under `/v1`, `/v2`, `/inference` and `/cohere`. Routes like `/invocations` would run inference without a key. So `lanius-serve` also loads `lanius_guard`, a small middleware that requires the key on every path. Before the tunnel opens, `lanius-serve` checks that the server answers 401 without a key, and refuses to publish otherwise.
+vLLM's own `--api-key` check covers only paths under `/v1`, `/v2`, `/inference` and `/cohere`. Routes like `/invocations` would run inference without a key. So `lanius-serve` also loads `lanius_guard`, a small middleware that requires the key on every path. Before Caddy starts, `lanius-serve` checks that the server answers 401 without a key, and refuses to publish otherwise.
 
 - **Default:** leave `VLLM_API_KEY` unset. A random key is generated each run and printed once, in the `LANIUS-READY` line.
 - **Fixed key:** put `export VLLM_API_KEY=...` before the `exec` line. The startup script is stored with the job in plain text, so use a key you don't reuse elsewhere.
@@ -72,7 +72,8 @@ Gated models need a Hugging Face token: `export HF_TOKEN=...`. It is stored in p
 | `VLLM_API_KEY` | random | API key clients send |
 | `LANIUS_HEALTH_TIMEOUT` | `3600` | Seconds for download and load before giving up |
 | `LANIUS_MAX_RUNTIME` | `14400` | Seconds until the server stops itself; `0` disables the cap |
-| `LANIUS_TUNNEL_TIMEOUT` | `120` | Seconds to wait for the tunnel URL |
+| `LANIUS_CERT_TIMEOUT` | `300` | Seconds to wait for the certificate after vLLM is ready |
+| `LANIUS_PUBLIC_IP` | set by Lanius | The machine's public IPv4; the URL and certificate name it |
 | `LANIUS_CUDA_COMPAT` | `auto` | CUDA forward compatibility: `auto` turns it on only when the driver is older than the image's CUDA; `0` off, `1` on |
 
 The runtime cap is on by default because a forgotten job keeps billing. Hitting it ends the job as a success.
@@ -81,13 +82,19 @@ vLLM's full log is written to `vllm.log` in the job's output directory. The job 
 
 vLLM sends anonymous usage data to the vLLM project by default. The image turns that off with `VLLM_NO_USAGE_STATS=1`.
 
-### Quick tunnel limits
+### How the URL works
 
-- Cloudflare documents quick tunnels as unsupported for Server-Sent Events, so streamed answers could arrive all at once. In our test on 2026-11-30 they streamed live (200 tokens, first chunk after 0.2 s, last after 1.3 s). Each start runs one streamed request through the URL and prints `STREAM-PROBE chunks=N first_chunk_s=X last_chunk_s=Y`. Close first and last times mean the stream was buffered.
-- Cloudflare limits a quick tunnel to 200 requests in flight, and gives no uptime guarantee. If the tunnel dies, the job ends rather than bill for a dead URL.
-- All traffic passes through Cloudflare.
+Lanius starts the container with port 443 published and `LANIUS_PUBLIC_IP` set to the machine's public IPv4. Once vLLM is ready and refuses requests without the key, `lanius-serve` starts Caddy on port 443. Caddy gets a Let's Encrypt certificate for the IP address itself, so the URL needs no domain name, and forwards requests to vLLM on loopback. `lanius-serve` prints the `LANIUS-READY` line only after a request through that certificate comes back refused without the key.
 
-See https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/trycloudflare/.
+- Traffic stays between the client and the GPU provider. Let's Encrypt signs the certificate and sees only the IP address, never requests.
+- Let's Encrypt issues IP certificates only as short-lived certificates, valid for 160 hours; Caddy renews them while the job runs. The certificate's private key stays inside the container and never reaches the job's output directory.
+- Caddy streams answers as they come (`flush_interval -1`).
+- The certificate check needs port 443 reachable from the internet. If the provider blocks it, the job ends after `LANIUS_CERT_TIMEOUT` with a message saying so.
+- Behind NAT, where the machine has no public IP of its own, the image refuses to start. A script that downloads for a long time first should run `lanius-serve --preflight || exit 1` at its top; the Mistral template does.
+- Let's Encrypt issues at most 5 certificates for one IP address in 7 days. A machine that gets an IP used by 5 earlier jobs that week fails its certificate.
+- If Caddy exits, the job ends rather than bill for a dead URL.
+
+To run the image outside Lanius: `docker run -p 443:443 -e LANIUS_PUBLIC_IP=<public ipv4> ...`.
 
 ### Without a startup script
 
@@ -95,13 +102,13 @@ With an empty script, the image's entrypoint is `lanius-serve`, and the job's co
 
 ### Build
 
-`vllm-serve/build.sh [IMAGE]` appends one layer (`cloudflared`, `lanius-serve`, `lanius-stream-probe`, `lanius_guard.py`) to the vLLM base image inside the registry with [crane](https://github.com/google/go-containerregistry/tree/main/cmd/crane). No Docker daemon, no local copy of the ~10 GB base. It needs `crane`, and `gh` logged in with `write:packages`. The `Dockerfile` describes the same image. Change both together. Commit before building: the image's revision label names the commit.
+`vllm-serve/build.sh [IMAGE]` appends one layer (`caddy`, `lanius-serve`, `lanius_guard.py`) to the vLLM base image inside the registry with [crane](https://github.com/google/go-containerregistry/tree/main/cmd/crane). No Docker daemon, no local copy of the ~10 GB base. It needs `crane`, and `gh` logged in with `write:packages`. The `Dockerfile` describes the same image. Change both together. Commit before building: the image's revision label names the commit.
 
 A home connection can be too slow for the base image's multi-GB layers. Then run the **build** workflow under Actions instead: pick the branch, optionally an image name, and it runs `build.sh` on a GitHub runner.
 
 ## vllm-serve-mistral5
 
-`ghcr.io/lanius-fabric/vllm-serve-mistral5:0.1` serves Mistral 5 Nano (mistralai/NemoChonk-Nano-95B-A7B-Preview) on one 96 GB GPU such as the RTX PRO 6000 Blackwell. It works like vllm-serve: same `lanius-serve` helper, same API key, settings and `LANIUS-READY` line. Use it with [`templates/mistral-5-nano-96gb.sh`](templates/mistral-5-nano-96gb.sh) and pick an RTX PRO 6000 ×1 on the map.
+`ghcr.io/lanius-fabric/vllm-serve-mistral5:0.2` serves Mistral 5 Nano (mistralai/NemoChonk-Nano-95B-A7B-Preview) on one 96 GB GPU such as the RTX PRO 6000 Blackwell. It works like vllm-serve: same `lanius-serve` helper, same API key, settings and `LANIUS-READY` line. Use it with [`templates/mistral-5-nano-96gb.sh`](templates/mistral-5-nano-96gb.sh) and pick an RTX PRO 6000 ×1 on the map.
 
 ### Why it is a separate image
 
@@ -122,4 +129,4 @@ The fork changes only Python files. So the image is vLLM's nightly build at the 
 
 ## License
 
-[MIT](LICENSE). The images also contain vLLM and cloudflared, both under the Apache License 2.0.
+[MIT](LICENSE). The images also contain vLLM and Caddy, both under the Apache License 2.0.

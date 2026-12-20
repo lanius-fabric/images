@@ -1,8 +1,8 @@
 # Mistral 5 Nano (95B total, 7B active, MXFP4) on one 96 GB GPU,
 # e.g. RTX PRO 6000 Blackwell.
-# Image: ghcr.io/lanius-fabric/vllm-serve-mistral5:0.1
+# Image: ghcr.io/lanius-fabric/vllm-serve-mistral5:0.2
 # Paste into the job's startup script. The log ends with
-#   LANIUS-READY url=https://....trycloudflare.com/v1 model=... key=...
+#   LANIUS-READY url=https://<machine ip>/v1 model=... key=...
 # Point any OpenAI-compatible client at url, with key as the API key.
 #
 # Preview model on a preview vLLM fork; see the README before relying on it.
@@ -18,7 +18,7 @@
 # Measured on a spot RTX PRO 6000, Verda FIN-02 (2026-12-19): weights
 # 59.1 GiB, KV pool 3,102,670 tokens, so 11.8 requests of the full
 # 262,144 tokens fit at once. Ready ~9 min after launch, about 94 tokens/s
-# for one request through the tunnel.
+# for one request through the former Cloudflare tunnel (image 0.1).
 #
 # The fork reads the checkpoint's tensor names before vLLM downloads
 # anything, and only from a local directory, so the script downloads first.
@@ -26,6 +26,8 @@
 MODEL=mistralai/NemoChonk-Nano-95B-A7B-Preview
 REVISION=8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07
 WEIGHTS=/root/mistral-5-nano
+# Fails in seconds on a machine that could not publish the URL.
+lanius-serve --preflight || exit 1
 echo "downloading $MODEL@$REVISION (63 GB)"
 HF_HUB_DISABLE_PROGRESS_BARS=1 python3 -c '
 import sys
