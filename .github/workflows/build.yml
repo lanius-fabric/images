@@ -10,6 +10,7 @@ on:
         options:
           - vllm-serve
           - vllm-serve-mistral5
+          - vllm-serve-muse-glimmer
         default: vllm-serve
       image:
         description: Image to push; empty uses build.sh's default

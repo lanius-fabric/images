@@ -1,0 +1,114 @@
+#!/bin/sh
+# lanius-muse-glimmer [VLLM_ARGS...]
+# Serves Muse Glimmer 1.5 30B with settings that fit the GPU it finds.
+# Reads GPU count, memory and generation, then hands over to lanius-serve.
+# VLLM_ARGS come last, so they win over the settings chosen here.
+set -eu
+
+# One 4-bit checkpoint for every card: Blackwell computes in NVFP4, older
+# cards use the 4-bit weights with 16-bit math. vLLM picks the kernels.
+MODEL=meta-models/Muse-Glimmer-1.5-30B-NVFP4
+MODEL_REVISION=10be8b0abc62ea899ac715f7d9ad29517b203604
+# Drafts tokens the model then checks; faster answers for 2 GB of memory.
+DRAFTER=meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant
+DRAFTER_REVISION=29586efd3008f8df8f0c6fd573ec283e3cd85e43
+# Meta's and vLLM's value; fewer can help with many requests at once.
+DRAFT_TOKENS=15
+
+# Tier edges in MiB lie between card sizes, because cards report less than
+# their nominal memory: a 24 GB L4 shows about 23000.
+MIN_MIB=20480
+IMAGES_MIB=28672
+MEDIUM_MIB=36864
+LARGE_MIB=71680
+# First generation with 16-bit bfloat math in hardware: Ampere.
+MIN_COMPUTE_CAP=80
+
+die() { echo "lanius-muse-glimmer: $*" >&2; exit 2; }
+
+case "${1:-}" in
+  -h|--help)
+    cat >&2 <<'EOF'
+usage: lanius-muse-glimmer [VLLM_ARGS...]
+
+Picks settings for the GPU it finds and starts lanius-serve. Any
+`vllm serve` flag can follow and wins over the choice made here.
+
+LANIUS_DRAFTER=auto|0|1  draft model; auto leaves it out on a single 24 GB card
+EOF
+    exit 2 ;;
+  ""|-*) ;;
+  *) die "takes only vllm flags, got '$1'; use lanius-serve for another model" ;;
+esac
+
+# nvidia-smi, not torch: a CUDA call here could fail on an older driver,
+# before lanius-serve turns on CUDA compatibility.
+GPUS=$(nvidia-smi --query-gpu=memory.total,compute_cap --format=csv,noheader,nounits) \
+  || die "nvidia-smi found no usable GPU"
+# Smallest card decides: "count min_mib min_cap", cap 0 when not reported.
+SUMMARY=$(printf '%s\n' "$GPUS" | awk -F', *' '
+  $1 ~ /^[0-9]+$/ {
+    n++
+    if (n == 1 || $1 + 0 < mib) mib = $1 + 0
+    c = 0
+    if (split($2, v, ".") == 2) c = v[1] * 10 + v[2]
+    if (n == 1 || c < cap) cap = c
+  }
+  END { print n + 0, mib + 0, cap + 0 }')
+COUNT=${SUMMARY%% *}
+CAP=${SUMMARY##* }
+MIB=${SUMMARY#* }
+MIB=${MIB% *}
+
+[ "$COUNT" -gt 0 ] || die "nvidia-smi reported no GPU memory: $GPUS"
+[ "$MIB" -ge "$MIN_MIB" ] || die "GPU has $MIB MiB; Muse Glimmer 1.5 needs a card with 24 GB or more"
+[ "$CAP" -eq 0 ] || [ "$CAP" -ge "$MIN_COMPUTE_CAP" ] \
+  || die "GPU is older than Ampere (compute capability below 8.0); pick an A100, L4 or newer"
+
+# Every card holds the whole model and answers its own requests. Splitting
+# over 4 or 8 cards would only copy the cache: the model has 2 KV heads.
+TP=1
+DP=$COUNT
+if [ "$MIB" -lt "$IMAGES_MIB" ] && [ "$COUNT" -ge 2 ]; then
+  # Half the weights per card leaves room for images and the drafter.
+  TIER="2x 24 GB: text and images" IMAGES=1 DRAFT=1 SEQS=8
+  TP=2
+  DP=$((COUNT / 2))
+elif [ "$MIB" -lt "$IMAGES_MIB" ]; then
+  # Images or the drafter would leave little memory for requests.
+  TIER="24 GB: text only" IMAGES=0 DRAFT=0 SEQS=16
+elif [ "$MIB" -lt "$MEDIUM_MIB" ]; then
+  TIER="32 GB: text and images" IMAGES=1 DRAFT=1 SEQS=8
+elif [ "$MIB" -lt "$LARGE_MIB" ]; then
+  TIER="40-48 GB: text and images" IMAGES=1 DRAFT=1 SEQS=16
+else
+  TIER="80 GB or more: text and images" IMAGES=1 DRAFT=1 SEQS=64
+fi
+
+case "${LANIUS_DRAFTER:-auto}" in
+  auto) ;;
+  0|1) DRAFT=$LANIUS_DRAFTER ;;
+  *) die "LANIUS_DRAFTER must be auto, 0 or 1, got '$LANIUS_DRAFTER'" ;;
+esac
+
+# Separate flags, so --spec-tokens in the script wins over the value here;
+# another drafter in the script replaces this one, whose revision is pinned.
+for arg in "$@"; do
+  case "$arg" in -sc|-sc=*|--speculative-config*|--speculative_config*|--spec-model*|--spec_model*) DRAFT=0 ;; esac
+done
+[ "$DRAFT" = 0 ] || set -- --speculative-config "{\"revision\":\"$DRAFTER_REVISION\"}" \
+  --spec-method dflash --spec-model "$DRAFTER" --spec-tokens "$DRAFT_TOKENS" "$@"
+[ "$IMAGES" = 1 ] || set -- --language-model-only "$@"
+# Room for one long video would take the memory requests need.
+set -- --revision "$MODEL_REVISION" \
+  --max-model-len auto \
+  --max-num-seqs "$SEQS" \
+  --tensor-parallel-size "$TP" \
+  --data-parallel-size "$DP" \
+  --limit-mm-per-prompt '{"video":0}' \
+  --reasoning-parser muse_glimmer \
+  --enable-auto-tool-choice --tool-call-parser muse_glimmer \
+  "$@"
+
+echo "lanius-muse-glimmer: $COUNT GPU(s), $MIB MiB each, tier $TIER, drafter $DRAFT, $DP server(s) on $TP GPU(s) each" >&2
+exec lanius-serve "$MODEL" "$@"
