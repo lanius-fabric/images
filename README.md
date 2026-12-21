@@ -156,9 +156,13 @@ Each card runs its own copy of the model behind the same URL, so the request lim
 
 The weights are Meta's own 4-bit release in the NVFP4 format, 17.4 GB plus 1.9 GB for the draft model. Blackwell cards compute in that format directly; older cards use the 4-bit weights with 16-bit math. Meta's INT4 release is no alternative, because vLLM cannot load it.
 
-### This image has not been run on a GPU
+### It ran correctly on one RTX PRO 4500
 
-The settings follow measurements that others published for an RTX 4090 and an RTX 5090, listed in vLLM's [recipe](https://recipes.vllm.ai/meta-models/Muse-Glimmer-1.5-30B). They used earlier builds of the same software. No published measurement was found for the L4, RTX PRO 4500, A100, RTX A6000, L40S or H100. Machines with several cards are untested too.
+On 2026-12-21 a 32 GB RTX PRO 4500 on Lanius was ready about five minutes after launch, and text, image and tool requests worked. The context length was 709,120 tokens. A single answer ran at 180 to 230 tokens per second for code and 67 to 75 for prose, and eight requests at once reached 817 in total.
+
+### Other cards and long prompts are untested
+
+No other card has run this image, and neither has a machine with several cards. Their settings follow measurements that others published for an RTX 4090 and an RTX 5090, listed in vLLM's [recipe](https://recipes.vllm.ai/meta-models/Muse-Glimmer-1.5-30B). The longest context was accepted at startup, but no long prompt was run to completion.
 
 ### Settings of its own
 
