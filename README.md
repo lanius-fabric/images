@@ -20,7 +20,7 @@ exec lanius-serve Qwen/Qwen3.6-35B-A3B-FP8 --max-model-len 65536
 
 ![Workload page, Script field and Save button](docs/img/2-script.png)
 
-**3. Pick a GPU and launch.** On the [map](https://lanius-fabric.com/#/), narrow **GPUs** to one with enough memory. The template's name says which size it was made for; the Qwen template needs 48 GB, e.g. **L40S ×1**. Then hit **Launch job**.
+**3. Pick a GPU and launch.** On the [map](https://lanius-fabric.com/#/), narrow **GPUs** to one with enough memory. The template's name says which size it was made for, or the smallest size when it ends in `and-up`; the Qwen template needs 48 GB, e.g. **L40S ×1**. Then hit **Launch job**.
 
 ![Map page, GPU filter and Launch job button](docs/img/3-launch.png)
 
@@ -126,6 +126,59 @@ The fork changes only Python files. So the image is vLLM's nightly build at the 
 ### Build
 
 `vllm-serve-mistral5/build.sh [IMAGE]` works like the vllm-serve build: no Docker daemon, needs `crane`, `git`, and `gh` with `write:packages`. It takes the shared helpers from `vllm-serve/`, so a change there reaches both images on their next build. The `Dockerfile` describes the same image; build it from the repo root with `docker build -f vllm-serve-mistral5/Dockerfile .`. The **build** workflow builds this image too: pick `vllm-serve-mistral5` as its target.
+
+## vllm-serve-muse-glimmer
+
+`ghcr.io/lanius-fabric/vllm-serve-muse-glimmer:0.1` serves Meta's Muse Glimmer 1.5 30B, a model for coding and agent work that reads text and images. One image covers NVIDIA cards from 24 GB up, because its helper `lanius-muse-glimmer` picks the settings for the card it finds. API key, settings and `LANIUS-READY` line are the same as for vllm-serve.
+
+### It starts without a script
+
+Set the image, leave **Script** empty and launch. To change a setting, paste [`templates/muse-glimmer-1.5-30b-24gb-and-up.sh`](templates/muse-glimmer-1.5-30b-24gb-and-up.sh) and edit it. Any `vllm serve` flag after the command wins over the helper's choice.
+
+### The card's memory decides the settings
+
+The draft model is a small second model that proposes words for the large one to check, which speeds up single answers. The context length is always the longest that fits, up to 1,048,576 tokens.
+
+- One 24 GB card, such as L4: text only, 16 requests at once, no draft model
+- 32 GB, such as RTX PRO 4500: text and images, 8 requests at once, draft model
+- 40 to 48 GB, such as A100, RTX A6000 and L40S: text and images, 16 requests at once, draft model
+- 80 GB or more, such as A100 80GB, H100, H200, RTX PRO 6000, B200 and B300: text and images, 64 requests at once, draft model
+
+### Cards that do not work are refused before the download
+
+The helper stops within seconds on a card with less than 24 GB or older than the Ampere generation of 2020. On Lanius that rules out only RENDER-S, a 16 GB P100. The smallest card decides the settings when a machine has several.
+
+### Several cards serve more requests, not faster answers
+
+Each card runs its own copy of the model behind the same URL, so the request limits above count per card. Cards with 24 GB are the exception: two of them share one copy, which makes room for images and the draft model. An odd 24 GB card stays unused.
+
+### One 4-bit checkpoint serves every card
+
+The weights are Meta's own 4-bit release in the NVFP4 format, 17.4 GB plus 1.9 GB for the draft model. Blackwell cards compute in that format directly; older cards use the 4-bit weights with 16-bit math. Meta's INT4 release is no alternative, because vLLM cannot load it.
+
+### It ran correctly on one RTX PRO 4500
+
+On 2026-12-21 a 32 GB RTX PRO 4500 on Lanius was ready about five minutes after launch, and text, image and tool requests worked. The context length was 709,120 tokens. A single answer ran at 180 to 230 tokens per second for code and 67 to 75 for prose, and eight requests at once reached 817 in total.
+
+### Other cards and long prompts are untested
+
+No other card has run this image, and neither has a machine with several cards. Their settings follow measurements that others published for an RTX 4090 and an RTX 5090, listed in vLLM's [recipe](https://recipes.vllm.ai/meta-models/Muse-Glimmer-1.5-30B). The longest context was accepted at startup, but no long prompt was run to completion.
+
+### Settings of its own
+
+- `LANIUS_DRAFTER=0` turns the draft model off, which leaves more room for context and can be faster with 16 or more requests at once; `1` forces it on a single 24 GB card
+- `--spec-tokens N` changes how many words the draft model proposes at a time, 15 by default
+- `--no-language-model-only` turns images on for a 24 GB card
+- `--limit-mm-per-prompt '{"video":1}'` allows video, which shortens the context a lot on cards with less than 80 GB
+- `--kv-cache-dtype nvfp4_swa_fp8` fits more context, on Blackwell cards only
+
+### Before you use it
+
+The machine needs about 60 GB of free disk. The weights are under Apache 2.0, and Meta adds a [usage policy](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/main/USAGE_POLICY.md). The vLLM inside is a preview build from 2026-12-21, because no vLLM release up to 0.35.0 contains the model.
+
+### It is built like the other images
+
+`vllm-serve-muse-glimmer/build.sh [IMAGE]` needs `crane`, and `gh` with `write:packages`. It takes the shared helpers from `vllm-serve/`, so a change there reaches this image on its next build. The **build** workflow builds it too: pick `vllm-serve-muse-glimmer` as its target.
 
 ## License
 
