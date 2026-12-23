@@ -1,0 +1,429 @@
+#!/usr/bin/env python3
+"""lanius-train --model MODEL --dataset DATASET [OPTIONS]
+
+Trains a LoRA adapter for a Hugging Face language model on one GPU and
+writes it, with resumable checkpoints, to the job's output directory.
+Run `lanius-train --help` for every option.
+"""
+import argparse
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+# Lanius copies the output directory every 10 minutes.
+DEFAULT_SAVE_MINUTES = 10
+# A forgotten job bills until it ends; 0 disables the cap.
+DEFAULT_MAX_RUNTIME_SECONDS = 4 * 3600
+# Leaves time to save before a hard cap ends the job.
+SAVE_RESERVE_SECONDS = 120
+# Lanius keeps at most 20 GiB per job.
+OUTPUT_CAP_BYTES = 20 * 1024**3
+
+
+def log(msg):
+    print(f"lanius-train: {msg}", file=sys.stderr, flush=True)
+
+
+def die(msg, code=2):
+    log(msg)
+    sys.exit(code)
+
+
+def parse_args(argv):
+    p = argparse.ArgumentParser(
+        prog="lanius-train",
+        description="LoRA fine-tuning of a Hugging Face language model on one GPU.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    p.add_argument("--model", required=True, help="Hugging Face model id, or a local directory")
+    p.add_argument("--dataset", required=True,
+                   help="Hugging Face dataset id, or an https URL / path to .jsonl, .json, .csv, .parquet or .txt")
+    p.add_argument("--dataset-config", default=None, help="Dataset configuration name on the Hub")
+    p.add_argument("--split", default="train", help="Dataset split to train on")
+    p.add_argument("--max-samples", type=int, default=0, help="Use only the first N rows; 0 uses all")
+    p.add_argument("--eval-fraction", type=float, default=0.0, help="Share of rows held out for eval loss")
+    p.add_argument("--max-length", type=int, default=2048, help="Tokens per example; longer ones are cut")
+    p.add_argument("--epochs", type=float, default=1.0, help="Passes over the dataset")
+    p.add_argument("--max-steps", type=int, default=-1, help="Stop after N optimizer steps; overrides --epochs")
+    p.add_argument("--lr", type=float, default=2e-4, help="Peak learning rate")
+    p.add_argument("--batch-size", type=int, default=4, help="Examples per GPU step")
+    p.add_argument("--grad-accum", type=int, default=4, help="GPU steps per optimizer step")
+    p.add_argument("--lora-r", type=int, default=16, help="LoRA rank")
+    p.add_argument("--lora-alpha", type=int, default=32, help="LoRA scaling")
+    p.add_argument("--lora-dropout", type=float, default=0.05)
+    p.add_argument("--target-modules", default="all-linear",
+                   help="Comma-separated module names, or all-linear")
+    p.add_argument("--4bit", dest="four_bit", action="store_true",
+                   help="QLoRA: load the base model in 4 bit (NF4) to save GPU memory")
+    p.add_argument("--packing", action="store_true", help="Pack short examples into full-length rows")
+    p.add_argument("--save-minutes", type=float, default=DEFAULT_SAVE_MINUTES,
+                   help="Minutes between checkpoints in the output directory")
+    p.add_argument("--keep", type=int, default=2, help="Checkpoints kept in the output directory")
+    p.add_argument("--resume", default=None,
+                   help="Continue from an earlier job: its output.tar download link, a tar file or a checkpoint directory")
+    p.add_argument("--sample", action="append", default=[],
+                   help="Prompt answered by the trained model at the end; repeatable")
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--set", dest="extra", action="append", default=[], metavar="KEY=VALUE",
+                   help="Any other trl SFTConfig field, e.g. --set lr_scheduler_type=constant")
+    return p.parse_args(argv)
+
+
+def parse_extra(pairs):
+    extra = {}
+    for pair in pairs:
+        if "=" not in pair:
+            die(f"--set expects KEY=VALUE, got '{pair}'")
+        key, value = pair.split("=", 1)
+        try:
+            extra[key] = json.loads(value)
+        except json.JSONDecodeError:
+            extra[key] = value
+    return extra
+
+
+def output_dir():
+    out = Path(os.environ.get("LANIUS_OUTPUT_DIR", "/tmp/lanius")).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    return out
+
+
+def max_runtime():
+    raw = os.environ.get("LANIUS_MAX_RUNTIME", str(DEFAULT_MAX_RUNTIME_SECONDS))
+    try:
+        value = int(raw)
+    except ValueError:
+        die(f"LANIUS_MAX_RUNTIME must be whole seconds, got '{raw}'")
+    return value
+
+
+# Rename is atomic, so Lanius never copies a half-written checkpoint.
+def publish(src, dest):
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    staging = dest.parent / f".incomplete-{dest.name}"
+    shutil.rmtree(staging, ignore_errors=True)
+    shutil.copytree(src, staging)
+    old = dest.parent / f".old-{dest.name}"
+    if dest.exists():
+        os.rename(dest, old)
+    os.rename(staging, dest)
+    shutil.rmtree(old, ignore_errors=True)
+
+
+def dir_bytes(path):
+    return sum(f.stat().st_size for f in path.rglob("*") if f.is_file())
+
+
+def fetch_resume(source, work):
+    """Returns a checkpoint directory from a link, tar file or directory."""
+    path = Path(source)
+    if source.startswith(("http://", "https://")):
+        tar_path = work / "resume.tar"
+        log("downloading the checkpoint to resume from")
+        with urllib.request.urlopen(source, timeout=60) as r, open(tar_path, "wb") as f:
+            shutil.copyfileobj(r, f, 1 << 20)
+        path = tar_path
+    if path.is_file():
+        extract = work / "resume"
+        with tarfile.open(path) as tar:
+            tar.extractall(extract, filter="data")
+        path = extract
+    if not path.is_dir():
+        die(f"--resume: '{source}' is neither a link, a tar file nor a directory")
+    if (path / "trainer_state.json").is_file():
+        return path
+    found = sorted((path / "checkpoints").glob("step-*")) if (path / "checkpoints").is_dir() else []
+    if not found:
+        die(f"--resume: no checkpoints/step-* with trainer_state.json in '{source}'")
+    return found[-1]
+
+
+def to_trl_format(ds):
+    """Maps common column layouts to the ones trl reads."""
+    cols = set(ds.column_names)
+    if "messages" in cols or {"prompt", "completion"} <= cols or "text" in cols:
+        return ds, "as is"
+    if "conversations" in cols:
+        roles = {"human": "user", "user": "user", "gpt": "assistant", "assistant": "assistant",
+                 "system": "system", "model": "assistant"}
+
+        def sharegpt(row):
+            return {"messages": [{"role": roles.get(t.get("from", t.get("role")), "user"),
+                                  "content": t.get("value", t.get("content", ""))}
+                                 for t in row["conversations"]]}
+        return ds.map(sharegpt, remove_columns=ds.column_names), "ShareGPT conversations -> messages"
+    if {"instruction", "output"} <= cols:
+        def alpaca(row):
+            prompt = row["instruction"]
+            if row.get("input"):
+                prompt = f"{prompt}\n\n{row['input']}"
+            return {"prompt": [{"role": "user", "content": prompt}],
+                    "completion": [{"role": "assistant", "content": row["output"]}]}
+        return ds.map(alpaca, remove_columns=ds.column_names), "Alpaca instruction/input/output -> prompt/completion"
+    die(f"dataset columns {sorted(cols)} are not a known layout; use messages, prompt+completion, "
+        "text, conversations, or instruction+output")
+
+
+def load_rows(args):
+    from datasets import load_dataset
+
+    src = args.dataset
+    kinds = {".jsonl": "json", ".json": "json", ".csv": "csv", ".parquet": "parquet", ".txt": "text"}
+    suffix = next((s for s in kinds if src.split("?")[0].endswith(s)), None)
+    if suffix:
+        ds = load_dataset(kinds[suffix], data_files=src, split="train")
+    elif src.startswith(("http://", "https://")) or Path(src).exists():
+        die(f"--dataset: cannot tell the file type of '{src}'; it must end in {', '.join(kinds)}")
+    else:
+        ds = load_dataset(src, args.dataset_config, split=args.split)
+    if args.max_samples:
+        ds = ds.select(range(min(args.max_samples, len(ds))))
+    ds, how = to_trl_format(ds)
+    log(f"dataset: {len(ds)} rows, {how}")
+    return ds
+
+
+def gpu_report(allow_cpu):
+    import torch
+
+    if not torch.cuda.is_available():
+        if allow_cpu:
+            log("no GPU; training on the CPU because LANIUS_ALLOW_CPU=1")
+            return "cpu", None
+        die("no CUDA GPU is visible in the container")
+    names = [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())]
+    mem = min(torch.cuda.get_device_properties(i).total_memory for i in range(len(names)))
+    log(f"GPU: {', '.join(names)}, {mem / 1024**3:.0f} GiB each")
+    if len(names) > 1:
+        log("only the first GPU is used; pick a single-GPU machine to pay for one")
+    bf16 = torch.cuda.is_bf16_supported()
+    return ("bf16" if bf16 else "fp16"), names[0]
+
+
+def main(argv):
+    args = parse_args(argv)
+    extra = parse_extra(args.extra)
+    out = output_dir()
+    cap = max_runtime()
+    started = time.monotonic()
+    deadline = started + cap - SAVE_RESERVE_SECONDS if cap > 0 else None
+    allow_cpu = os.environ.get("LANIUS_ALLOW_CPU") == "1"
+
+    # One GPU: extra cards would bill without doing work.
+    os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
+    os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+    # Progress bars flood the job log; the step lines replace them.
+    os.environ.setdefault("HF_DATASETS_DISABLE_PROGRESS_BARS", "1")
+    os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+
+    import torch
+    import transformers
+    import peft
+    import trl
+    from peft import LoraConfig
+    from transformers import AutoTokenizer, TrainerCallback
+    from transformers.trainer_callback import PrinterCallback
+    from trl import SFTConfig, SFTTrainer
+
+    precision, gpu = gpu_report(allow_cpu)
+    work = Path(tempfile.mkdtemp(prefix="lanius-train-"))
+    resume_dir = fetch_resume(args.resume, work) if args.resume else None
+    if resume_dir:
+        log(f"resuming from {resume_dir.name}")
+
+    tokenizer = AutoTokenizer.from_pretrained(args.model)
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    ds = load_rows(args)
+    conversational = "messages" in ds.column_names or isinstance(ds[0].get("prompt"), list)
+    if conversational and not tokenizer.chat_template:
+        die(f"{args.model} has no chat template; use a chat or instruct model, or a dataset with a text column")
+    eval_ds = None
+    if args.eval_fraction > 0:
+        split = ds.train_test_split(test_size=args.eval_fraction, seed=args.seed)
+        ds, eval_ds = split["train"], split["test"]
+
+    quant = None
+    if args.four_bit:
+        from transformers import BitsAndBytesConfig
+        quant = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
+                                   bnb_4bit_use_double_quant=True,
+                                   bnb_4bit_compute_dtype=torch.bfloat16 if precision == "bf16" else torch.float16)
+    dtype = {"bf16": "bfloat16", "fp16": "float16", "cpu": "float32"}[precision]
+    targets = args.target_modules if args.target_modules == "all-linear" else args.target_modules.split(",")
+    lora = LoraConfig(r=args.lora_r, lora_alpha=args.lora_alpha, lora_dropout=args.lora_dropout,
+                      target_modules=targets, task_type="CAUSAL_LM")
+
+    run_dir = work / "run"
+    config = dict(
+        output_dir=str(run_dir),
+        num_train_epochs=args.epochs,
+        max_steps=args.max_steps,
+        learning_rate=args.lr,
+        per_device_train_batch_size=args.batch_size,
+        gradient_accumulation_steps=args.grad_accum,
+        max_length=args.max_length,
+        packing=args.packing,
+        warmup_steps=0.03,
+        lr_scheduler_type="cosine",
+        logging_steps=1,
+        logging_first_step=True,
+        disable_tqdm=True,
+        # Saves are triggered by time, not steps.
+        save_strategy="no",
+        eval_strategy="no",
+        gradient_checkpointing=True,
+        gradient_checkpointing_kwargs={"use_reentrant": False},
+        bf16=precision == "bf16",
+        fp16=precision == "fp16",
+        use_cpu=precision == "cpu",
+        # Lanius machines may lack shared memory for workers.
+        dataloader_num_workers=0,
+        report_to="none",
+        seed=args.seed,
+        model_init_kwargs={"dtype": dtype},
+    )
+    config.update(extra)
+    sft_config = SFTConfig(**config)
+
+    metrics_path = out / "metrics.jsonl"
+    save_every = args.save_minutes * 60
+
+    class LaniusCallback(TrainerCallback):
+        def __init__(self):
+            self.last_save = time.monotonic()
+            self.stop_reason = None
+            self.term_requested = False
+            self.t0 = self.step0 = None
+
+        def on_train_begin(self, a, state, control, **kw):
+            self.t0, self.step0 = time.monotonic(), state.global_step
+            self.last_save = self.t0
+
+        def on_log(self, a, state, control, logs=None, **kw):
+            logs = dict(logs or {})
+            row = {"step": state.global_step, "epoch": round(state.epoch or 0, 4),
+                   "elapsed_s": round(time.monotonic() - started), **logs}
+            with open(metrics_path, "a") as f:
+                f.write(json.dumps(row) + "\n")
+            if "loss" in logs:
+                done = state.global_step - self.step0
+                left = state.max_steps - state.global_step
+                per_step = (time.monotonic() - self.t0) / done if done > 0 else None
+                eta = f"{per_step * left / 60:.0f} min" if per_step else "?"
+                print(f"step {state.global_step}/{state.max_steps}  loss {logs['loss']:.4f}  "
+                      f"lr {logs.get('learning_rate', 0):.2e}  eta {eta}", flush=True)
+            if "eval_loss" in logs:
+                print(f"step {state.global_step}  eval_loss {logs['eval_loss']:.4f}", flush=True)
+
+        def on_step_end(self, a, state, control, **kw):
+            now = time.monotonic()
+            if self.term_requested or (deadline and now >= deadline):
+                self.stop_reason = "stop requested" if self.term_requested else "LANIUS_MAX_RUNTIME reached"
+                control.should_training_stop = True
+                control.should_save = True
+            elif now - self.last_save >= save_every:
+                control.should_save = True
+                if eval_ds is not None:
+                    control.should_evaluate = True
+            return control
+
+        def on_save(self, a, state, control, **kw):
+            self.last_save = time.monotonic()
+            ckpt = run_dir / f"checkpoint-{state.global_step}"
+            if not ckpt.is_dir():
+                return
+            dest = out / "checkpoints" / f"step-{state.global_step:06d}"
+            publish(ckpt, dest)
+            shutil.rmtree(ckpt, ignore_errors=True)
+            kept = sorted((out / "checkpoints").glob("step-*"))
+            for old in kept[:-args.keep] if args.keep > 0 else []:
+                shutil.rmtree(old, ignore_errors=True)
+            log(f"checkpoint step {state.global_step} saved to checkpoints/{dest.name}")
+            used = dir_bytes(out)
+            if used > OUTPUT_CAP_BYTES * 0.8:
+                log(f"output directory holds {used / 1024**3:.1f} GiB of Lanius's 20 GiB cap; lower --keep")
+
+    cb = LaniusCallback()
+    trainer = SFTTrainer(model=args.model, args=sft_config, train_dataset=ds, eval_dataset=eval_ds,
+                         processing_class=tokenizer, peft_config=lora, quantization_config=quant,
+                         callbacks=[cb])
+    trainer.remove_callback(PrinterCallback)
+
+    trainable, total = trainer.model.get_nb_trainable_parameters()
+    log(f"model {args.model}: {total / 1e9:.2f} B parameters, LoRA trains {trainable / 1e6:.1f} M "
+        f"({100 * trainable / total:.2f} %), {precision}{', 4 bit' if quant else ''}")
+
+    # The next step end saves, then training stops.
+    def on_term(signum, frame):
+        log("stop requested; saving a checkpoint after this step")
+        cb.term_requested = True
+    signal.signal(signal.SIGTERM, on_term)
+
+    run_info = {
+        "model": args.model, "dataset": args.dataset, "split": args.split, "rows": len(ds),
+        "gpu": gpu, "precision": precision, "four_bit": bool(quant),
+        "lora": {"r": args.lora_r, "alpha": args.lora_alpha, "dropout": args.lora_dropout,
+                 "target_modules": args.target_modules},
+        "versions": {"torch": torch.__version__, "transformers": transformers.__version__,
+                     "trl": trl.__version__, "peft": peft.__version__},
+        "image_version": os.environ.get("LANIUS_TRAIN_VERSION", "dev"),
+        "resumed_from": resume_dir.name if resume_dir else None,
+    }
+    result = trainer.train(resume_from_checkpoint=str(resume_dir) if resume_dir else None)
+    if eval_ds is not None and not cb.stop_reason:
+        trainer.evaluate()
+
+    final = work / "adapter"
+    trainer.save_model(str(final))
+    tokenizer.save_pretrained(str(final))
+    publish(final, out / "adapter")
+
+    # Skipped after a stop: generation can outlast the grace period.
+    if args.sample and not cb.stop_reason:
+        samples = []
+        model = trainer.model
+        model.eval()
+        model.config.use_cache = True
+        device = next(model.parameters()).device
+        for prompt in args.sample:
+            if tokenizer.chat_template:
+                text = tokenizer.apply_chat_template([{"role": "user", "content": prompt}],
+                                                     tokenize=False, add_generation_prompt=True)
+            else:
+                text = prompt
+            enc = tokenizer(text, return_tensors="pt").to(device)
+            with torch.no_grad():
+                gen = model.generate(**enc, max_new_tokens=256, do_sample=False)
+            answer = tokenizer.decode(gen[0][enc["input_ids"].shape[1]:], skip_special_tokens=True)
+            samples.append({"prompt": prompt, "answer": answer})
+            print(f"--- sample\n> {prompt}\n{answer}\n", flush=True)
+        with open(out / ".samples.json.tmp", "w") as f:
+            json.dump(samples, f, indent=2, ensure_ascii=False)
+        os.rename(out / ".samples.json.tmp", out / "samples.json")
+
+    minutes = (time.monotonic() - started) / 60
+    loss = getattr(result, "training_loss", None)
+    run_info.update({"steps": trainer.state.global_step, "max_steps": trainer.state.max_steps,
+                     "train_loss": loss, "minutes": round(minutes, 1), "stop_reason": cb.stop_reason})
+    with open(out / ".run.json.tmp", "w") as f:
+        json.dump(run_info, f, indent=2)
+    os.rename(out / ".run.json.tmp", out / "run.json")
+    shutil.rmtree(work, ignore_errors=True)
+
+    state = f"{cb.stop_reason}; continue with --resume" if cb.stop_reason else "finished"
+    loss_text = f"{loss:.4f}" if loss is not None else "?"
+    print(f"LANIUS-DONE adapter=adapter/ steps={trainer.state.global_step}/{trainer.state.max_steps} "
+          f"loss={loss_text} minutes={minutes:.0f} ({state})", flush=True)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
