@@ -191,9 +191,17 @@ The machine needs about 60 GB of free disk. The weights are under Apache 2.0, an
 
 `ghcr.io/lanius-fabric/vllm-serve-qwen3-tts:0.1` turns text into speech with Alibaba's Qwen3-TTS 1.7B. You describe a voice in words, and the model reads your text in it. API key, settings and `LANIUS-READY` line are the same as for vllm-serve.
 
-### It has not run on a GPU yet
+### It ran correctly on one L4
 
-The helper's GPU checks and settings were tested on a laptop with simulated cards. Start-up, memory use and speed on a real card are unmeasured.
+On 2026-12-23 the image ran on Lanius on an L4 (24 GB) in Paris, EUR 0.9844 per hour, and was called from outside over HTTPS:
+
+- Ready about 8 minutes after launch
+- About 30 seconds of speech took 10 to 12 seconds to generate, one request at a time
+- GPU memory reached 7.7 GB, sampled every 20 seconds
+- The same request with the same `seed` returned an identical file
+- A speech request without the key got 401
+
+A transcription of four takes in English, each in a different described voice, matched the text apart from the spelling of a brand name and one added "s". Other cards, other languages, the `preset` mode, streaming and several requests at once are untested.
 
 ### It starts without a script
 
