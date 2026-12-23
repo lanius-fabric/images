@@ -160,9 +160,16 @@ The weights are Meta's own 4-bit release in the NVFP4 format, 17.4 GB plus 1.9 G
 
 On 2026-12-21 a 32 GB RTX PRO 4500 on Lanius was ready about five minutes after launch, and text, image and tool requests worked. The context length was 709,120 tokens. A single answer ran at 180 to 230 tokens per second for code and 67 to 75 for prose, and eight requests at once reached 817 in total.
 
+### It also ran on an L4 and an RTX PRO 6000
+
+On 2026-12-23 two more cards ran the image on Lanius, with an empty script, and were called from outside over HTTPS. A request without the key got 401 on both.
+
+- **L4, 24 GB (Scaleway, on demand):** ready 6.4 minutes after launch. It chose text only, no draft model, and a KV cache of 333,628 tokens. A coding answer ran at 16 tokens per second.
+- **RTX PRO 6000, 96 GB (Verda, spot):** ready about 6 minutes after launch, in the 80 GB tier with images and the draft model. Coding answers ran at 164 to 224 tokens per second. An image sent inline as base64 was described correctly. An image given as a Wikimedia link was refused with 422; the cause was not checked.
+
 ### Other cards and long prompts are untested
 
-No other card has run this image, and neither has a machine with several cards. Their settings follow measurements that others published for an RTX 4090 and an RTX 5090, listed in vLLM's [recipe](https://recipes.vllm.ai/meta-models/Muse-Glimmer-1.5-30B). The longest context was accepted at startup, but no long prompt was run to completion.
+The 40 to 48 GB tier and machines with several cards have not run this image. Their settings follow measurements that others published for an RTX 4090 and an RTX 5090, listed in vLLM's [recipe](https://recipes.vllm.ai/meta-models/Muse-Glimmer-1.5-30B). The longest context was accepted at startup, but no long prompt was run to completion.
 
 ### Settings of its own
 
