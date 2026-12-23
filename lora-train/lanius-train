@@ -6,17 +6,25 @@ writes it, with resumable checkpoints, to the job's output directory.
 Run `lanius-train --help` for every option.
 """
 import argparse
+import http.client
+import ipaddress
 import json
 import os
+import re
 import shutil
 import signal
+import socket
+import ssl
+import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 # Lanius copies the output directory every 10 minutes.
 DEFAULT_SAVE_MINUTES = 10
@@ -26,6 +34,32 @@ DEFAULT_MAX_RUNTIME_SECONDS = 4 * 3600
 SAVE_RESERVE_SECONDS = 120
 # Lanius keeps at most 20 GiB per job.
 OUTPUT_CAP_BYTES = 20 * 1024**3
+# Resume download and archive extraction limits.
+MAX_RESUME_BYTES = OUTPUT_CAP_BYTES
+MAX_RESUME_EXTRACTED_BYTES = OUTPUT_CAP_BYTES
+MAX_RESUME_MEMBERS = 10_000
+MAX_RESUME_REDIRECTS = 5
+MAX_DOWNLOAD_SECONDS = 1800
+DOWNLOAD_READ_TIMEOUT = 60
+# SFTConfig keys that can bypass runtime, output, or hub-token guards.
+BLOCKED_SET_KEYS = frozenset({
+    "output_dir",
+    "model_init_kwargs",
+    "push_to_hub",
+    "hub_token",
+    "hub_model_id",
+    "hub_private_repo",
+    "hub_strategy",
+    "report_to",
+    "save_strategy",
+    "save_steps",
+    "save_total_limit",
+    "logging_dir",
+    "resume_from_checkpoint",
+    "dataloader_num_workers",
+})
+_URL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
+_ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 
 
 def log(msg):
@@ -77,12 +111,61 @@ def parse_args(argv):
     return p.parse_args(argv)
 
 
+def has_url_scheme(value):
+    return bool(_URL_SCHEME_RE.match(value))
+
+
+def redact_url(value):
+    """Strips credentials, query strings, and fragments from URLs for safe logging."""
+    if not isinstance(value, str) or "://" not in value:
+        return value
+    try:
+        parts = urllib.parse.urlsplit(value)
+        if not parts.scheme or not parts.netloc:
+            return "<redacted-url>"
+        host = parts.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        port = f":{parts.port}" if parts.port is not None else ""
+        return f"{parts.scheme}://{host}{port}{parts.path}"
+    except ValueError:
+        return "<redacted-url>"
+
+
+def safe_log_text(text):
+    cleaned = _ANSI_RE.sub("", str(text))
+    return "".join(ch if (ch in "\n\t" or ord(ch) >= 32 and ord(ch) != 127) else " " for ch in cleaned)
+
+
+def validate_args(args):
+    if args.max_samples < 0:
+        die(f"--max-samples must be 0 or positive, got {args.max_samples}")
+    if not (0.0 <= args.eval_fraction < 1.0):
+        die(f"--eval-fraction must be in [0, 1), got {args.eval_fraction}")
+    if args.max_length < 1:
+        die(f"--max-length must be at least 1, got {args.max_length}")
+    if args.batch_size < 1:
+        die(f"--batch-size must be at least 1, got {args.batch_size}")
+    if args.grad_accum < 1:
+        die(f"--grad-accum must be at least 1, got {args.grad_accum}")
+    if args.lora_r < 1:
+        die(f"--lora-r must be at least 1, got {args.lora_r}")
+    if args.save_minutes < 1:
+        die(f"--save-minutes must be at least 1, got {args.save_minutes}")
+    if args.keep < 1:
+        die(f"--keep must be at least 1, got {args.keep}")
+
+
 def parse_extra(pairs):
     extra = {}
     for pair in pairs:
         if "=" not in pair:
             die(f"--set expects KEY=VALUE, got '{pair}'")
         key, value = pair.split("=", 1)
+        if not key or key != key.strip():
+            die(f"--set key must not be empty or padded with whitespace: '{key}'")
+        if key in BLOCKED_SET_KEYS or key.startswith("hub_"):
+            die(f"--set does not allow '{key}'; use the dedicated flags instead")
         try:
             extra[key] = json.loads(value)
         except json.JSONDecodeError:
@@ -102,7 +185,16 @@ def max_runtime():
         value = int(raw)
     except ValueError:
         die(f"LANIUS_MAX_RUNTIME must be whole seconds, got '{raw}'")
+    if value < 0:
+        die(f"LANIUS_MAX_RUNTIME must be 0 or positive seconds, got '{raw}'")
     return value
+
+
+def check_runtime_limits(stop_flag, deadline):
+    if stop_flag["requested"]:
+        die("stop requested before training began", code=143)
+    if deadline and time.monotonic() >= deadline:
+        die("LANIUS_MAX_RUNTIME reached before training began", code=124)
 
 
 # Rename is atomic, so Lanius never copies a half-written checkpoint.
@@ -110,39 +202,246 @@ def publish(src, dest):
     dest.parent.mkdir(parents=True, exist_ok=True)
     staging = dest.parent / f".incomplete-{dest.name}"
     shutil.rmtree(staging, ignore_errors=True)
-    shutil.copytree(src, staging)
-    old = dest.parent / f".old-{dest.name}"
-    if dest.exists():
-        os.rename(dest, old)
-    os.rename(staging, dest)
-    shutil.rmtree(old, ignore_errors=True)
+    try:
+        shutil.copytree(src, staging)
+        old = dest.parent / f".old-{dest.name}"
+        shutil.rmtree(old, ignore_errors=True)
+        if dest.exists():
+            os.rename(dest, old)
+        os.rename(staging, dest)
+        shutil.rmtree(old, ignore_errors=True)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
 
 
 def dir_bytes(path):
-    return sum(f.stat().st_size for f in path.rglob("*") if f.is_file())
+    total = 0
+    for f in path.rglob("*"):
+        try:
+            st = f.lstat()
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode):
+            total += st.st_size
+    return total
 
 
-def fetch_resume(source, work):
-    """Returns a checkpoint directory from a link, tar file or directory."""
+def _is_public_ip(ip_str):
+    addr = ipaddress.ip_address(ip_str)
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return addr.is_global and not addr.is_multicast
+
+
+def resolve_public_ip(host, port):
+    if not host:
+        raise ValueError("URL has no hostname")
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as e:
+        raise ValueError(f"cannot resolve '{host}': {e}") from e
+    if not infos:
+        raise ValueError(f"hostname '{host}' did not resolve")
+    for _, _, _, _, sockaddr in infos:
+        if not _is_public_ip(sockaddr[0]):
+            raise ValueError(f"blocked non-public address for '{host}'")
+    return infos[0][4][0]
+
+
+def validate_public_https_url(url, flag_name):
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in url):
+        die(f"{flag_name}: URL contains control characters")
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+    except ValueError:
+        die(f"{flag_name}: invalid URL '{redact_url(url)}'")
+    if parts.scheme.lower() != "https" or not parts.hostname:
+        die(f"{flag_name}: only https:// links are allowed, got '{redact_url(url)}'")
+    try:
+        resolve_public_ip(parts.hostname, port or 443)
+    except ValueError as e:
+        die(f"{flag_name}: {e}")
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """Connects to a validated public IP while verifying TLS for the original hostname."""
+
+    def __init__(self, host, port=None, timeout=socket._GLOBAL_DEFAULT_TIMEOUT,
+                 source_address=None, *, context=None, check_hostname=None):
+        super().__init__(host, port=port, timeout=timeout, source_address=source_address,
+                         context=context or ssl.create_default_context())
+
+    def connect(self):
+        pinned_ip = resolve_public_ip(self.host, self.port)
+        sock = socket.create_connection((pinned_ip, self.port), self.timeout, self.source_address)
+        try:
+            self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+        except BaseException:
+            sock.close()
+            raise
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_PinnedHTTPSConnection, req, context=self._context)
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Allows only a bounded number of https:// redirects."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in resolved):
+            raise urllib.error.URLError("redirect URL contains control characters")
+        parts = urllib.parse.urlsplit(resolved)
+        if parts.scheme.lower() != "https" or not parts.hostname:
+            raise urllib.error.URLError(f"blocked redirect to non-https URL: {redact_url(resolved)}")
+        hops = getattr(req, "_lanius_hops", 0) + 1
+        if hops > MAX_RESUME_REDIRECTS:
+            raise urllib.error.URLError(f"too many redirects (limit {MAX_RESUME_REDIRECTS})")
+        new_req = super().redirect_request(req, fp, code, msg, headers, resolved)
+        if new_req is not None:
+            new_req._lanius_hops = hops
+        return new_req
+
+
+def _build_resume_opener():
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _PinnedHTTPSHandler(context=ssl.create_default_context()),
+        _SafeRedirectHandler(),
+    )
+
+
+def download_resume(source, tar_path, deadline=None, stop_flag=None, opener=None,
+                    max_bytes=MAX_RESUME_BYTES, max_seconds=MAX_DOWNLOAD_SECONDS):
+    validate_public_https_url(source, "--resume")
+    dl_deadline = time.monotonic() + max_seconds
+    if deadline is not None:
+        dl_deadline = min(dl_deadline, deadline)
+    remaining = dl_deadline - time.monotonic()
+    if remaining <= 0:
+        die("--resume: no runtime left to download the checkpoint", code=124)
+    active_opener = opener if opener is not None else _build_resume_opener()
+    log(f"downloading the checkpoint to resume from {redact_url(source)}")
+    total = 0
+    try:
+        req = urllib.request.Request(source, method="GET")
+        read_timeout = min(DOWNLOAD_READ_TIMEOUT, max(1.0, remaining))
+        with active_opener.open(req, timeout=read_timeout) as r, open(tar_path, "wb") as f:
+            length_hdr = r.headers.get("Content-Length") if getattr(r, "headers", None) else None
+            if length_hdr is not None:
+                try:
+                    declared = int(length_hdr)
+                except ValueError:
+                    declared = -1
+                if declared > max_bytes:
+                    raise ValueError(f"archive exceeds {max_bytes / 1024**3:.1f} GiB limit")
+            while True:
+                if stop_flag and stop_flag["requested"]:
+                    raise InterruptedError("stop requested during download")
+                if time.monotonic() >= dl_deadline:
+                    raise TimeoutError("download exceeded time limit")
+                chunk = r.read(1 << 20)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ValueError(f"archive exceeds {max_bytes / 1024**3:.1f} GiB limit")
+                f.write(chunk)
+    except urllib.error.HTTPError as e:
+        tar_path.unlink(missing_ok=True)
+        die(f"--resume: download from {redact_url(source)} failed (HTTP {e.code})")
+    except InterruptedError:
+        tar_path.unlink(missing_ok=True)
+        die("--resume: stop requested during download", code=143)
+    except TimeoutError:
+        tar_path.unlink(missing_ok=True)
+        die(f"--resume: download from {redact_url(source)} timed out", code=124)
+    except Exception as e:
+        tar_path.unlink(missing_ok=True)
+        die(f"--resume: download from {redact_url(source)} failed ({type(e).__name__}: {redact_url(str(e))})")
+
+
+def extract_resume_tar(tar_path, extract_dir, max_members=MAX_RESUME_MEMBERS,
+                       max_bytes=MAX_RESUME_EXTRACTED_BYTES):
+    """Extracts only regular files and directories within strict count and size limits."""
+    extract_dir.mkdir(parents=True, exist_ok=True)
+    root = extract_dir.resolve()
+    count = 0
+    total_bytes = 0
+    try:
+        with tarfile.open(tar_path, "r:*") as tar:
+            for member in tar:
+                count += 1
+                if count > max_members:
+                    raise ValueError(f"archive exceeds {max_members} entries")
+                if member.issym() or member.islnk():
+                    raise ValueError(f"archive contains unsupported link '{member.name}'")
+                if not (member.isfile() or member.isdir()):
+                    raise ValueError(f"archive contains unsupported entry type '{member.name}'")
+                rel = PurePosixPath(member.name)
+                if rel.is_absolute() or ".." in rel.parts:
+                    raise ValueError(f"archive contains unsafe path '{member.name}'")
+                if not rel.parts:
+                    continue
+                target = (root / Path(*rel.parts)).resolve()
+                try:
+                    target.relative_to(root)
+                except ValueError as e:
+                    raise ValueError(f"archive path escapes extraction dir: '{member.name}'") from e
+                if member.isdir():
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+                if member.size < 0 or member.size > max_bytes or total_bytes + member.size > max_bytes:
+                    raise ValueError(f"extracted archive exceeds {max_bytes / 1024**3:.1f} GiB limit")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                src = tar.extractfile(member)
+                if src is None:
+                    raise ValueError(f"cannot read archive entry '{member.name}'")
+                with src, open(target, "wb") as dst:
+                    while True:
+                        chunk = src.read(1 << 20)
+                        if not chunk:
+                            break
+                        total_bytes += len(chunk)
+                        if total_bytes > max_bytes:
+                            raise ValueError(f"extracted archive exceeds {max_bytes / 1024**3:.1f} GiB limit")
+                        dst.write(chunk)
+                os.chmod(target, 0o644)
+    except Exception as e:
+        shutil.rmtree(extract_dir, ignore_errors=True)
+        die(f"--resume: invalid archive ({e})")
+
+
+def fetch_resume(source, work, deadline=None, stop_flag=None, opener=None):
+    """Returns a checkpoint directory from an https link, tar file or directory."""
+    safe_source = redact_url(source)
     path = Path(source)
-    if source.startswith(("http://", "https://")):
+    if has_url_scheme(source):
+        if not source.startswith("https://"):
+            die(f"--resume: only https:// links are allowed, got '{safe_source}'")
         tar_path = work / "resume.tar"
-        log("downloading the checkpoint to resume from")
-        with urllib.request.urlopen(source, timeout=60) as r, open(tar_path, "wb") as f:
-            shutil.copyfileobj(r, f, 1 << 20)
+        download_resume(source, tar_path, deadline=deadline, stop_flag=stop_flag, opener=opener)
         path = tar_path
     if path.is_file():
         extract = work / "resume"
-        with tarfile.open(path) as tar:
-            tar.extractall(extract, filter="data")
+        extract_resume_tar(path, extract)
         path = extract
     if not path.is_dir():
-        die(f"--resume: '{source}' is neither a link, a tar file nor a directory")
+        die(f"--resume: '{safe_source}' is neither an https:// link, a tar file nor a directory")
     if (path / "trainer_state.json").is_file():
         return path
-    found = sorted((path / "checkpoints").glob("step-*")) if (path / "checkpoints").is_dir() else []
+    found = (
+        sorted(p for p in (path / "checkpoints").glob("step-*")
+               if p.is_dir() and (p / "trainer_state.json").is_file())
+        if (path / "checkpoints").is_dir()
+        else []
+    )
     if not found:
-        die(f"--resume: no checkpoints/step-* with trainer_state.json in '{source}'")
+        die(f"--resume: no checkpoints/step-* with trainer_state.json in '{safe_source}'")
     return found[-1]
 
 
@@ -176,19 +475,42 @@ def load_rows(args):
     from datasets import load_dataset
 
     src = args.dataset
+    safe_src = redact_url(src)
+    if has_url_scheme(src):
+        if not src.startswith("https://"):
+            die(f"--dataset: only https:// links are allowed, got '{safe_src}'")
+        validate_public_https_url(src, "--dataset")
+        base_path = urllib.parse.urlsplit(src).path.lower()
+    else:
+        base_path = src.split("?")[0].split("#")[0].lower()
     kinds = {".jsonl": "json", ".json": "json", ".csv": "csv", ".parquet": "parquet", ".txt": "text"}
-    suffix = next((s for s in kinds if src.split("?")[0].endswith(s)), None)
+    suffix = next((s for s in kinds if base_path.endswith(s)), None)
     if suffix:
         ds = load_dataset(kinds[suffix], data_files=src, split="train")
-    elif src.startswith(("http://", "https://")) or Path(src).exists():
-        die(f"--dataset: cannot tell the file type of '{src}'; it must end in {', '.join(kinds)}")
+    elif src.startswith("https://") or Path(src).exists():
+        die(f"--dataset: cannot tell the file type of '{safe_src}'; it must end in {', '.join(kinds)}")
     else:
         ds = load_dataset(src, args.dataset_config, split=args.split)
-    if args.max_samples:
+    if args.max_samples > 0:
         ds = ds.select(range(min(args.max_samples, len(ds))))
+    if len(ds) == 0:
+        die(f"dataset '{safe_src}' is empty")
     ds, how = to_trl_format(ds)
     log(f"dataset: {len(ds)} rows, {how}")
     return ds
+
+
+def detect_host_gpu_count():
+    try:
+        res = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    if res.returncode != 0:
+        return 0
+    return sum(1 for line in res.stdout.splitlines() if line.strip())
 
 
 def gpu_report(allow_cpu):
@@ -210,6 +532,7 @@ def gpu_report(allow_cpu):
 
 def main(argv):
     args = parse_args(argv)
+    validate_args(args)
     extra = parse_extra(args.extra)
     out = output_dir()
     cap = max_runtime()
@@ -217,9 +540,22 @@ def main(argv):
     deadline = started + cap - SAVE_RESERVE_SECONDS if cap > 0 else None
     allow_cpu = os.environ.get("LANIUS_ALLOW_CPU") == "1"
 
+    # Flag-only handler: avoids non-reentrant I/O inside signal context.
+    stop_flag = {"requested": False}
+
+    def on_term(signum, frame):
+        stop_flag["requested"] = True
+
+    signal.signal(signal.SIGTERM, on_term)
+
     # One GPU: extra cards would bill without doing work.
+    if "CUDA_VISIBLE_DEVICES" not in os.environ:
+        host_gpus = detect_host_gpu_count()
+        if host_gpus > 1:
+            log(f"detected {host_gpus} GPUs; only the first GPU is used; pick a single-GPU machine to pay for one")
     os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+    os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
     # Progress bars flood the job log; the step lines replace them.
     os.environ.setdefault("HF_DATASETS_DISABLE_PROGRESS_BARS", "1")
     os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
@@ -235,194 +571,210 @@ def main(argv):
 
     precision, gpu = gpu_report(allow_cpu)
     work = Path(tempfile.mkdtemp(prefix="lanius-train-"))
-    resume_dir = fetch_resume(args.resume, work) if args.resume else None
-    if resume_dir:
-        log(f"resuming from {resume_dir.name}")
+    try:
+        check_runtime_limits(stop_flag, deadline)
+        resume_dir = fetch_resume(args.resume, work, deadline=deadline, stop_flag=stop_flag) if args.resume else None
+        if resume_dir:
+            log(f"resuming from {resume_dir.name}")
 
-    tokenizer = AutoTokenizer.from_pretrained(args.model)
-    if tokenizer.pad_token is None:
-        tokenizer.pad_token = tokenizer.eos_token
-    ds = load_rows(args)
-    conversational = "messages" in ds.column_names or isinstance(ds[0].get("prompt"), list)
-    if conversational and not tokenizer.chat_template:
-        die(f"{args.model} has no chat template; use a chat or instruct model, or a dataset with a text column")
-    eval_ds = None
-    if args.eval_fraction > 0:
-        split = ds.train_test_split(test_size=args.eval_fraction, seed=args.seed)
-        ds, eval_ds = split["train"], split["test"]
+        check_runtime_limits(stop_flag, deadline)
+        tokenizer = AutoTokenizer.from_pretrained(args.model)
+        if tokenizer.pad_token is None:
+            tokenizer.pad_token = tokenizer.eos_token
+        check_runtime_limits(stop_flag, deadline)
+        ds = load_rows(args)
+        conversational = "messages" in ds.column_names or isinstance(ds[0].get("prompt"), list)
+        if conversational and not tokenizer.chat_template:
+            die(f"{redact_url(args.model)} has no chat template; use a chat or instruct model, or a dataset with a text column")
+        eval_ds = None
+        if args.eval_fraction > 0:
+            split = ds.train_test_split(test_size=args.eval_fraction, seed=args.seed)
+            ds, eval_ds = split["train"], split["test"]
 
-    quant = None
-    if args.four_bit:
-        from transformers import BitsAndBytesConfig
-        quant = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
-                                   bnb_4bit_use_double_quant=True,
-                                   bnb_4bit_compute_dtype=torch.bfloat16 if precision == "bf16" else torch.float16)
-    dtype = {"bf16": "bfloat16", "fp16": "float16", "cpu": "float32"}[precision]
-    targets = args.target_modules if args.target_modules == "all-linear" else args.target_modules.split(",")
-    lora = LoraConfig(r=args.lora_r, lora_alpha=args.lora_alpha, lora_dropout=args.lora_dropout,
-                      target_modules=targets, task_type="CAUSAL_LM")
+        quant = None
+        if args.four_bit:
+            from transformers import BitsAndBytesConfig
+            quant = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
+                                       bnb_4bit_use_double_quant=True,
+                                       bnb_4bit_compute_dtype=torch.bfloat16 if precision == "bf16" else torch.float16)
+        dtype = {"bf16": "bfloat16", "fp16": "float16", "cpu": "float32"}[precision]
+        targets = args.target_modules if args.target_modules == "all-linear" else args.target_modules.split(",")
+        lora = LoraConfig(r=args.lora_r, lora_alpha=args.lora_alpha, lora_dropout=args.lora_dropout,
+                          target_modules=targets, task_type="CAUSAL_LM")
 
-    run_dir = work / "run"
-    config = dict(
-        output_dir=str(run_dir),
-        num_train_epochs=args.epochs,
-        max_steps=args.max_steps,
-        learning_rate=args.lr,
-        per_device_train_batch_size=args.batch_size,
-        gradient_accumulation_steps=args.grad_accum,
-        max_length=args.max_length,
-        packing=args.packing,
-        warmup_steps=0.03,
-        lr_scheduler_type="cosine",
-        logging_steps=1,
-        logging_first_step=True,
-        disable_tqdm=True,
-        # Saves are triggered by time, not steps.
-        save_strategy="no",
-        eval_strategy="no",
-        gradient_checkpointing=True,
-        gradient_checkpointing_kwargs={"use_reentrant": False},
-        bf16=precision == "bf16",
-        fp16=precision == "fp16",
-        use_cpu=precision == "cpu",
-        # Lanius machines may lack shared memory for workers.
-        dataloader_num_workers=0,
-        report_to="none",
-        seed=args.seed,
-        model_init_kwargs={"dtype": dtype},
-    )
-    config.update(extra)
-    sft_config = SFTConfig(**config)
+        run_dir = work / "run"
+        config = dict(
+            output_dir=str(run_dir),
+            num_train_epochs=args.epochs,
+            max_steps=args.max_steps,
+            learning_rate=args.lr,
+            per_device_train_batch_size=args.batch_size,
+            gradient_accumulation_steps=args.grad_accum,
+            max_length=args.max_length,
+            packing=args.packing,
+            warmup_steps=0.03,
+            lr_scheduler_type="cosine",
+            logging_steps=1,
+            logging_first_step=True,
+            disable_tqdm=True,
+            # Saves are triggered by time, not steps.
+            save_strategy="no",
+            eval_strategy="no",
+            gradient_checkpointing=True,
+            gradient_checkpointing_kwargs={"use_reentrant": False},
+            bf16=precision == "bf16",
+            fp16=precision == "fp16",
+            use_cpu=precision == "cpu",
+            # Lanius machines may lack shared memory for workers.
+            dataloader_num_workers=0,
+            report_to="none",
+            seed=args.seed,
+            model_init_kwargs={"dtype": dtype},
+        )
+        config.update(extra)
+        sft_config = SFTConfig(**config)
 
-    metrics_path = out / "metrics.jsonl"
-    save_every = args.save_minutes * 60
+        metrics_path = out / "metrics.jsonl"
+        save_every = args.save_minutes * 60
 
-    class LaniusCallback(TrainerCallback):
-        def __init__(self):
-            self.last_save = time.monotonic()
-            self.stop_reason = None
-            self.term_requested = False
-            self.t0 = self.step0 = None
+        class LaniusCallback(TrainerCallback):
+            def __init__(self):
+                self.last_save = time.monotonic()
+                self.stop_reason = None
+                self.term_requested = False
+                self.t0 = self.step0 = None
 
-        def on_train_begin(self, a, state, control, **kw):
-            self.t0, self.step0 = time.monotonic(), state.global_step
-            self.last_save = self.t0
+            def on_train_begin(self, a, state, control, **kw):
+                self.t0, self.step0 = time.monotonic(), state.global_step
+                self.last_save = self.t0
 
-        def on_log(self, a, state, control, logs=None, **kw):
-            logs = dict(logs or {})
-            row = {"step": state.global_step, "epoch": round(state.epoch or 0, 4),
-                   "elapsed_s": round(time.monotonic() - started), **logs}
-            with open(metrics_path, "a") as f:
-                f.write(json.dumps(row) + "\n")
-            if "loss" in logs:
-                done = state.global_step - self.step0
-                left = state.max_steps - state.global_step
-                per_step = (time.monotonic() - self.t0) / done if done > 0 else None
-                eta = f"{per_step * left / 60:.0f} min" if per_step else "?"
-                print(f"step {state.global_step}/{state.max_steps}  loss {logs['loss']:.4f}  "
-                      f"lr {logs.get('learning_rate', 0):.2e}  eta {eta}", flush=True)
-            if "eval_loss" in logs:
-                print(f"step {state.global_step}  eval_loss {logs['eval_loss']:.4f}", flush=True)
+            def on_log(self, a, state, control, logs=None, **kw):
+                logs = dict(logs or {})
+                row = {"step": state.global_step, "epoch": round(state.epoch or 0, 4),
+                       "elapsed_s": round(time.monotonic() - started), **logs}
+                with open(metrics_path, "a") as f:
+                    f.write(json.dumps(row) + "\n")
+                if "loss" in logs:
+                    done = state.global_step - self.step0
+                    left = state.max_steps - state.global_step
+                    per_step = (time.monotonic() - self.t0) / done if done > 0 else None
+                    eta = f"{per_step * left / 60:.0f} min" if per_step else "?"
+                    print(f"step {state.global_step}/{state.max_steps}  loss {logs['loss']:.4f}  "
+                          f"lr {logs.get('learning_rate', 0):.2e}  eta {eta}", flush=True)
+                if "eval_loss" in logs:
+                    print(f"step {state.global_step}  eval_loss {logs['eval_loss']:.4f}", flush=True)
 
-        def on_step_end(self, a, state, control, **kw):
-            now = time.monotonic()
-            if self.term_requested or (deadline and now >= deadline):
-                self.stop_reason = "stop requested" if self.term_requested else "LANIUS_MAX_RUNTIME reached"
-                control.should_training_stop = True
-                control.should_save = True
-            elif now - self.last_save >= save_every:
-                control.should_save = True
-                if eval_ds is not None:
-                    control.should_evaluate = True
-            return control
+            def on_step_end(self, a, state, control, **kw):
+                now = time.monotonic()
+                if stop_flag["requested"] and not self.term_requested:
+                    log("stop requested; saving a checkpoint after this step")
+                    self.term_requested = True
+                if self.term_requested or (deadline and now >= deadline):
+                    self.stop_reason = "stop requested" if self.term_requested else "LANIUS_MAX_RUNTIME reached"
+                    control.should_training_stop = True
+                    control.should_save = True
+                elif now - self.last_save >= save_every:
+                    control.should_save = True
+                    if eval_ds is not None:
+                        control.should_evaluate = True
+                return control
 
-        def on_save(self, a, state, control, **kw):
-            self.last_save = time.monotonic()
-            ckpt = run_dir / f"checkpoint-{state.global_step}"
-            if not ckpt.is_dir():
-                return
-            dest = out / "checkpoints" / f"step-{state.global_step:06d}"
-            publish(ckpt, dest)
-            shutil.rmtree(ckpt, ignore_errors=True)
-            kept = sorted((out / "checkpoints").glob("step-*"))
-            for old in kept[:-args.keep] if args.keep > 0 else []:
-                shutil.rmtree(old, ignore_errors=True)
-            log(f"checkpoint step {state.global_step} saved to checkpoints/{dest.name}")
-            used = dir_bytes(out)
-            if used > OUTPUT_CAP_BYTES * 0.8:
-                log(f"output directory holds {used / 1024**3:.1f} GiB of Lanius's 20 GiB cap; lower --keep")
+            def on_save(self, a, state, control, **kw):
+                self.last_save = time.monotonic()
+                ckpt = run_dir / f"checkpoint-{state.global_step}"
+                if not ckpt.is_dir():
+                    return
+                dest = out / "checkpoints" / f"step-{state.global_step:06d}"
+                publish(ckpt, dest)
+                shutil.rmtree(ckpt, ignore_errors=True)
+                kept = sorted(p for p in (out / "checkpoints").glob("step-*") if p.is_dir())
+                for old in kept[:-args.keep]:
+                    shutil.rmtree(old, ignore_errors=True)
+                kept = kept[-args.keep:]
+                log(f"checkpoint step {state.global_step} saved to checkpoints/{dest.name}")
+                used = dir_bytes(out)
+                while used > OUTPUT_CAP_BYTES and len(kept) > 1:
+                    drop = kept.pop(0)
+                    shutil.rmtree(drop, ignore_errors=True)
+                    log(f"output exceeded 20 GiB cap; removed older checkpoint checkpoints/{drop.name}")
+                    used = dir_bytes(out)
+                if used > OUTPUT_CAP_BYTES:
+                    log(f"warning: output directory holds {used / 1024**3:.1f} GiB, above Lanius's 20 GiB cap")
+                elif used > OUTPUT_CAP_BYTES * 0.8:
+                    log(f"output directory holds {used / 1024**3:.1f} GiB of Lanius's 20 GiB cap; lower --keep")
 
-    cb = LaniusCallback()
-    trainer = SFTTrainer(model=args.model, args=sft_config, train_dataset=ds, eval_dataset=eval_ds,
-                         processing_class=tokenizer, peft_config=lora, quantization_config=quant,
-                         callbacks=[cb])
-    trainer.remove_callback(PrinterCallback)
+        cb = LaniusCallback()
+        check_runtime_limits(stop_flag, deadline)
+        trainer = SFTTrainer(model=args.model, args=sft_config, train_dataset=ds, eval_dataset=eval_ds,
+                             processing_class=tokenizer, peft_config=lora, quantization_config=quant,
+                             callbacks=[cb])
+        trainer.remove_callback(PrinterCallback)
 
-    trainable, total = trainer.model.get_nb_trainable_parameters()
-    log(f"model {args.model}: {total / 1e9:.2f} B parameters, LoRA trains {trainable / 1e6:.1f} M "
-        f"({100 * trainable / total:.2f} %), {precision}{', 4 bit' if quant else ''}")
+        trainable, total = trainer.model.get_nb_trainable_parameters()
+        log(f"model {redact_url(args.model)}: {total / 1e9:.2f} B parameters, LoRA trains {trainable / 1e6:.1f} M "
+            f"({100 * trainable / total:.2f} %), {precision}{', 4 bit' if quant else ''}")
 
-    # The next step end saves, then training stops.
-    def on_term(signum, frame):
-        log("stop requested; saving a checkpoint after this step")
-        cb.term_requested = True
-    signal.signal(signal.SIGTERM, on_term)
+        run_info = {
+            "model": redact_url(args.model), "dataset": redact_url(args.dataset), "split": args.split, "rows": len(ds),
+            "gpu": gpu, "precision": precision, "four_bit": bool(quant),
+            "lora": {"r": args.lora_r, "alpha": args.lora_alpha, "dropout": args.lora_dropout,
+                     "target_modules": args.target_modules},
+            "versions": {"torch": torch.__version__, "transformers": transformers.__version__,
+                         "trl": trl.__version__, "peft": peft.__version__},
+            "image_version": os.environ.get("LANIUS_TRAIN_VERSION", "dev"),
+            "resumed_from": resume_dir.name if resume_dir else None,
+        }
+        result = trainer.train(resume_from_checkpoint=str(resume_dir) if resume_dir else None)
+        if stop_flag["requested"] and not cb.stop_reason:
+            cb.stop_reason = "stop requested"
+        if eval_ds is not None and not cb.stop_reason and not (deadline and time.monotonic() >= deadline):
+            trainer.evaluate()
 
-    run_info = {
-        "model": args.model, "dataset": args.dataset, "split": args.split, "rows": len(ds),
-        "gpu": gpu, "precision": precision, "four_bit": bool(quant),
-        "lora": {"r": args.lora_r, "alpha": args.lora_alpha, "dropout": args.lora_dropout,
-                 "target_modules": args.target_modules},
-        "versions": {"torch": torch.__version__, "transformers": transformers.__version__,
-                     "trl": trl.__version__, "peft": peft.__version__},
-        "image_version": os.environ.get("LANIUS_TRAIN_VERSION", "dev"),
-        "resumed_from": resume_dir.name if resume_dir else None,
-    }
-    result = trainer.train(resume_from_checkpoint=str(resume_dir) if resume_dir else None)
-    if eval_ds is not None and not cb.stop_reason:
-        trainer.evaluate()
+        final = work / "adapter"
+        trainer.save_model(str(final))
+        tokenizer.save_pretrained(str(final))
+        publish(final, out / "adapter")
 
-    final = work / "adapter"
-    trainer.save_model(str(final))
-    tokenizer.save_pretrained(str(final))
-    publish(final, out / "adapter")
+        # Skipped after a stop: generation can outlast the grace period.
+        if args.sample and not cb.stop_reason and not stop_flag["requested"] and not (deadline and time.monotonic() >= deadline):
+            samples = []
+            model = trainer.model
+            model.eval()
+            model.config.use_cache = True
+            device = next(model.parameters()).device
+            for prompt in args.sample:
+                if stop_flag["requested"] or (deadline and time.monotonic() >= deadline):
+                    cb.stop_reason = "stop requested" if stop_flag["requested"] else "LANIUS_MAX_RUNTIME reached"
+                    break
+                if tokenizer.chat_template:
+                    text = tokenizer.apply_chat_template([{"role": "user", "content": prompt}],
+                                                         tokenize=False, add_generation_prompt=True)
+                else:
+                    text = prompt
+                enc = tokenizer(text, return_tensors="pt").to(device)
+                with torch.no_grad():
+                    gen = model.generate(**enc, max_new_tokens=256, do_sample=False)
+                answer = tokenizer.decode(gen[0][enc["input_ids"].shape[1]:], skip_special_tokens=True)
+                samples.append({"prompt": prompt, "answer": answer})
+                print(f"--- sample\n> {safe_log_text(prompt)}\n{safe_log_text(answer)}\n", flush=True)
+            with open(out / ".samples.json.tmp", "w") as f:
+                json.dump(samples, f, indent=2, ensure_ascii=False)
+            os.rename(out / ".samples.json.tmp", out / "samples.json")
 
-    # Skipped after a stop: generation can outlast the grace period.
-    if args.sample and not cb.stop_reason:
-        samples = []
-        model = trainer.model
-        model.eval()
-        model.config.use_cache = True
-        device = next(model.parameters()).device
-        for prompt in args.sample:
-            if tokenizer.chat_template:
-                text = tokenizer.apply_chat_template([{"role": "user", "content": prompt}],
-                                                     tokenize=False, add_generation_prompt=True)
-            else:
-                text = prompt
-            enc = tokenizer(text, return_tensors="pt").to(device)
-            with torch.no_grad():
-                gen = model.generate(**enc, max_new_tokens=256, do_sample=False)
-            answer = tokenizer.decode(gen[0][enc["input_ids"].shape[1]:], skip_special_tokens=True)
-            samples.append({"prompt": prompt, "answer": answer})
-            print(f"--- sample\n> {prompt}\n{answer}\n", flush=True)
-        with open(out / ".samples.json.tmp", "w") as f:
-            json.dump(samples, f, indent=2, ensure_ascii=False)
-        os.rename(out / ".samples.json.tmp", out / "samples.json")
+        minutes = (time.monotonic() - started) / 60
+        loss = getattr(result, "training_loss", None)
+        run_info.update({"steps": trainer.state.global_step, "max_steps": trainer.state.max_steps,
+                         "train_loss": loss, "minutes": round(minutes, 1), "stop_reason": cb.stop_reason})
+        with open(out / ".run.json.tmp", "w") as f:
+            json.dump(run_info, f, indent=2)
+        os.rename(out / ".run.json.tmp", out / "run.json")
 
-    minutes = (time.monotonic() - started) / 60
-    loss = getattr(result, "training_loss", None)
-    run_info.update({"steps": trainer.state.global_step, "max_steps": trainer.state.max_steps,
-                     "train_loss": loss, "minutes": round(minutes, 1), "stop_reason": cb.stop_reason})
-    with open(out / ".run.json.tmp", "w") as f:
-        json.dump(run_info, f, indent=2)
-    os.rename(out / ".run.json.tmp", out / "run.json")
-    shutil.rmtree(work, ignore_errors=True)
-
-    state = f"{cb.stop_reason}; continue with --resume" if cb.stop_reason else "finished"
-    loss_text = f"{loss:.4f}" if loss is not None else "?"
-    print(f"LANIUS-DONE adapter=adapter/ steps={trainer.state.global_step}/{trainer.state.max_steps} "
-          f"loss={loss_text} minutes={minutes:.0f} ({state})", flush=True)
+        state = f"{cb.stop_reason}; continue with --resume" if cb.stop_reason else "finished"
+        loss_text = f"{loss:.4f}" if loss is not None else "?"
+        print(f"LANIUS-DONE adapter=adapter/ steps={trainer.state.global_step}/{trainer.state.max_steps} "
+              f"loss={loss_text} minutes={minutes:.0f} ({state})", flush=True)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 if __name__ == "__main__":

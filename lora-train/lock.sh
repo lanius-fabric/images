@@ -4,7 +4,7 @@
 set -eu
 
 # Same base as the Dockerfile and build.sh; change all three together.
-BASE=pytorch/pytorch:2.14.1-cuda13.0-cudnn9-runtime
+BASE=pytorch/pytorch:2.14.1-cuda13.0-cudnn9-runtime@sha256:3c0b174a1339193a5bcc4b37d737c9f5ca3c4782a2293d3888e4271367eddf44
 PLATFORM=linux/amd64
 PY=3.12
 
@@ -13,15 +13,24 @@ WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
 # The base's packages, read from its layers without pulling the image.
-for digest in $(crane manifest --platform "$PLATFORM" "$BASE" | python3 -c 'import json,sys; print("\n".join(l["digest"] for l in json.load(sys.stdin)["layers"]))'); do
-  crane blob "$BASE@$digest" | tar -tzf - 2>/dev/null | sed -n -E "s#^usr/local/lib/python$PY/dist-packages/([^/]+)\.dist-info/\$#\1#p"
-done | sed -E 's/^(.+)-([^-]+)$/\1==\2/; s/\+[a-z0-9]+$//' | sort -u > "$WORK/base.txt"
+BASE_REPO="${BASE%%@*}"
+crane manifest --platform "$PLATFORM" "$BASE" | python3 -c 'import json,sys; print("\n".join(l["digest"] for l in json.load(sys.stdin)["layers"]))' > "$WORK/layers.txt"
+[ -s "$WORK/layers.txt" ] || { echo "lock.sh: no layers found in $BASE" >&2; exit 1; }
+: > "$WORK/base-raw.txt"
+while IFS= read -r digest; do
+  [ -n "$digest" ] || continue
+  crane blob "$BASE_REPO@$digest" > "$WORK/layer.tar"
+  tar -tf "$WORK/layer.tar" | sed -n -E "s#^usr/local/lib/python$PY/(dist|site)-packages/([^/]+)\.dist-info/?\$#\2#p" >> "$WORK/base-raw.txt"
+done < "$WORK/layers.txt"
+rm -f "$WORK/layer.tar"
+sed -E 's/^(.+)-([^-]+)$/\1==\2/; s/\+[a-z0-9]+$//' "$WORK/base-raw.txt" | sort -u > "$WORK/base.txt"
 [ -s "$WORK/base.txt" ] || { echo "lock.sh: found no packages in $BASE" >&2; exit 1; }
 
 # Base versions are kept where the new packages allow it.
 # click: huggingface-hub needs a newer one than the base has.
 grep -v -E '^click==' "$WORK/base.txt" > "$WORK/constraints.txt"
 uv pip compile "$HERE/requirements.in" -c "$WORK/constraints.txt" \
+  --index-url https://pypi.org/simple \
   --python-version "$PY" --python-platform x86_64-manylinux_2_28 \
   --no-header --no-annotate --generate-hashes -q -o "$WORK/full.txt"
 
