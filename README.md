@@ -180,6 +180,88 @@ The machine needs about 60 GB of free disk. The weights are under Apache 2.0, an
 
 `vllm-serve-muse-glimmer/build.sh [IMAGE]` needs `crane`, and `gh` with `write:packages`. It takes the shared helpers from `vllm-serve/`, so a change there reaches this image on its next build. The **build** workflow builds it too: pick `vllm-serve-muse-glimmer` as its target.
 
+## lora-train
+
+`ghcr.io/lanius-fabric/lora-train:0.1` trains a LoRA adapter for a Hugging Face language model on one GPU. A LoRA adapter is a small set of extra weights, tens to hundreds of MB, that changes how the base model answers without changing the base model itself. The image is PyTorch's official CUDA image plus Hugging Face's training libraries (transformers, TRL, PEFT) and one helper, `lanius-train`.
+
+### Use it
+
+Set the image on [Workload](https://lanius-fabric.com/#/workload), paste [`templates/lora-qwen3.5-9b-48gb.sh`](templates/lora-qwen3.5-9b-48gb.sh) under **Script**, change `--dataset` to your data, then pick a 48 GB GPU such as **RTX A6000 ×1** and launch. The job log prints one line per optimizer step and ends with
+
+```
+LANIUS-DONE adapter=adapter/ steps=<done>/<total> loss=<final training loss> minutes=<runtime> (finished)
+```
+
+The job ends by itself. Download its `output.tar` from the job page.
+
+### The output directory holds the adapter and the checkpoints
+
+- `adapter/`: the trained adapter, with the tokenizer, ready for PEFT or vLLM
+- `checkpoints/step-NNNNNN/`: the last two checkpoints, with optimizer state, for `--resume`
+- `metrics.jsonl`: one line per step: loss, learning rate, elapsed seconds
+- `samples.json`: the answers to the `--sample` prompts, from the trained model
+- `run.json`: model, dataset, GPU, library versions, steps, final loss, why it stopped
+
+Each checkpoint is written under a temporary name and renamed when complete, so the copy Lanius makes every 10 minutes never holds a half-written one. A directory named `.incomplete-...` in an `output.tar` is such an unfinished write; ignore it.
+
+### A stopped job continues where it stopped
+
+Lanius keeps the newest copy of the output directory when a job stops early: the balance ran out, a spot machine was reclaimed, or you stopped it. Launch the same script again with `--resume` and the old job's `output.tar` download link. `lanius-train` downloads it, takes the newest checkpoint and continues from that step, with the same data order and learning-rate schedule. At most about 10 minutes of training are lost.
+
+The runtime cap and a stop request save a checkpoint before the job ends. The job page signs a new download link on every request, valid for 15 minutes; copy it right before the relaunch. Lanius keeps a stopped job's output for 24 hours and other jobs' for 7 days.
+
+### Your data comes from a link
+
+Lanius has no upload for inputs yet. `--dataset` takes a Hugging Face dataset id, or an https link to a `.jsonl`, `.json`, `.csv`, `.parquet` or `.txt` file. Rows need one of these layouts:
+
+- `messages`: a chat, a list of `{"role", "content"}`; trained with the model's chat template
+- `prompt` and `completion`: loss only on the completion
+- `instruction`, `input` (optional) and `output`: the Alpaca layout, turned into prompt and completion
+- `conversations` with `from` and `value`: the ShareGPT layout, turned into `messages`
+- `text`: plain text, loss on every token
+
+The Alpha Terms forbid personal data in jobs. A private dataset on the Hub needs `export HF_TOKEN=...`, which is stored with the job in plain text.
+
+### Options
+
+`lanius-train --help` lists all of them with their defaults. The common ones:
+
+- `--model`: Hugging Face id of the base model, a chat or instruct model for chat data
+- `--epochs`, `--max-steps`, `--max-samples`: how much to train
+- `--max-length`: tokens per row; longer rows are cut
+- `--batch-size`, `--grad-accum`: rows per GPU step, and GPU steps per update; lower `--batch-size` on out-of-memory
+- `--lr`, `--lora-r`, `--lora-alpha`, `--target-modules`: learning rate and adapter shape; `all-linear` adapts every linear layer
+- `--4bit`: QLoRA, the base model's weights loaded in 4 bit instead of 16, which needs less GPU memory and trains more slowly
+- `--packing`: packs short rows into full-length ones, faster on datasets of short rows
+- `--eval-fraction`: holds out a share of rows and reports their loss at every checkpoint
+- `--save-minutes`, `--keep`: checkpoint rhythm and how many stay in the output
+- `--sample "..."`: a prompt the trained model answers at the end, repeatable
+- `--set KEY=VALUE`: any other field of TRL's [SFTConfig](https://huggingface.co/docs/trl/sft_trainer), e.g. `--set lr_scheduler_type=constant`
+
+### Settings
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `LANIUS_MAX_RUNTIME` | `14400` | Seconds until training saves and stops; `0` disables the cap |
+| `HF_TOKEN` | unset | Token for gated models and private datasets |
+| `LANIUS_ALLOW_CPU` | unset | `1` trains on the CPU when no GPU is visible, for testing on a laptop |
+
+The runtime cap is on by default because a forgotten job keeps billing. It ends the job as a success, with a checkpoint to resume from.
+
+### One GPU per job
+
+`lanius-train` uses the first GPU only. A machine with several cards bills for all of them, so pick a single-card offer.
+
+### What was tested
+
+Tested on 2026-12-23 on a laptop CPU, outside Lanius and outside the image, with SmolLM2-135M-Instruct: training, checkpoints, `--sample`, the runtime cap, a stop request and `--resume` from an `output.tar` served over HTTP. Qwen3.5-0.8B trained three steps on the CPU, with transformers' slower PyTorch fallback for its linear-attention layers; the run was stopped before it saved.
+
+The image was built for x86 and run under emulation on an ARM laptop: torch, transformers, TRL, PEFT, datasets and accelerate import. A training run inside the image did not finish under emulation, and importing bitsandbytes hung there, so `--4bit` is unchecked. No GPU has run this image yet: the template's memory, time and cost are not measured, and neither is whether flash-linear-attention speeds up Qwen3.5 on a GPU.
+
+### Build
+
+`lora-train/build.sh [IMAGE]` appends one layer to PyTorch's image inside the registry with crane, like the vllm-serve build. It needs `crane`, `uv`, and `gh` with `write:packages`. The layer holds `lanius-train` and the packages pinned in `lora-train/requirements.txt`, installed to `/opt/lanius/python`, which is on `PYTHONPATH`. The pins cover only what the base image lacks, so PyTorch and its CUDA libraries stay the base's own. `lora-train/lock.sh` regenerates the pins from `requirements.in` against the base image. The **build** workflow builds this image too: pick `lora-train` as its target.
+
 ## License
 
 [MIT](LICENSE). The images also contain vLLM and Caddy, both under the Apache License 2.0.
