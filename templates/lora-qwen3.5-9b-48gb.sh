@@ -16,11 +16,14 @@
 # The Alpha Terms forbid personal data in jobs.
 #
 # The image is about 4 GB to download, and every run downloads 19.3 GB
-# of weights again. Not yet run on a GPU: memory and time are unmeasured.
+# of weights again. Measured on a spot L40S (2026-12-23): training starts
+# about 5 min after launch, the 125 steps take about 11 min, about EUR 0.21
+# on spot. The adapter is 205 MB.
 #
 # Every 10 minutes a checkpoint lands in checkpoints/; Lanius copies the
 # output directory on the same rhythm. If the job stops early, launch
-# it again with --resume and the output.tar download link of the old job.
+# it again with --resume and the output.tar download link of the old job;
+# training after the newest copied checkpoint is lost.
 #
 # Stops itself after this many seconds and saves first; 0 disables it.
 export LANIUS_MAX_RUNTIME=14400

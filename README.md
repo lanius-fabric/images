@@ -206,9 +206,9 @@ Each checkpoint is written under a temporary name and renamed when complete, so 
 
 ### A stopped job continues where it stopped
 
-Lanius keeps the newest copy of the output directory when a job stops early: the balance ran out, a spot machine was reclaimed, or you stopped it. Launch the same script again with `--resume` and the old job's `output.tar` download link. `lanius-train` downloads it, takes the newest checkpoint and continues from that step, with the same data order and learning-rate schedule. At most about 10 minutes of training are lost.
+Lanius keeps the newest copy of the output directory when a job stops early: the balance ran out, a spot machine was reclaimed, or you stopped it. Launch the same script again with `--resume` and the old job's `output.tar` download link. `lanius-train` downloads it, takes the newest checkpoint in it and continues from that step, with the same data order and learning-rate schedule. Training after that checkpoint is lost: with the defaults up to about 20 minutes, because checkpoints and Lanius's copies both come every 10 minutes and are not aligned. A smaller `--save-minutes` brings it closer to 10.
 
-The runtime cap and a stop request save a checkpoint before the job ends. The job page signs a new download link on every request, valid for 15 minutes; copy it right before the relaunch. Lanius keeps a stopped job's output for 24 hours and other jobs' for 7 days.
+The runtime cap saves a checkpoint before the job ends. Stopping a job on Lanius does not: it deletes the machine without signalling the container, so the last 10-minute copy is what remains. Outside Lanius, a SIGTERM saves first. The job page signs a new download link on every request, valid for 15 minutes; copy it right before the relaunch. Lanius keeps a stopped job's output for 24 hours and other jobs' for 7 days.
 
 ### Your data comes from a link
 
@@ -254,9 +254,16 @@ The runtime cap is on by default because a forgotten job keeps billing. It ends 
 
 ### What was tested
 
-Tested on 2026-12-23 on a laptop CPU, outside Lanius and outside the image, with SmolLM2-135M-Instruct: training, checkpoints, `--sample`, the runtime cap, a stop request and `--resume` from an `output.tar` served over HTTP. Qwen3.5-0.8B trained three steps on the CPU, with transformers' slower PyTorch fallback for its linear-attention layers; the run was stopped before it saved.
+On 2026-12-23 the template ran on Lanius on a spot L40S ×1 (48 GB) at Verda FIN-02, EUR 0.7386 per hour, in two jobs:
 
-The image was built for x86 and run under emulation on an ARM laptop: torch, transformers, TRL, PEFT, datasets and accelerate import. A training run inside the image did not finish under emulation, and importing bitsandbytes hung there, so `--4bit` is unchecked. No GPU has run this image yet: the template's memory, time and cost are not measured, and neither is whether flash-linear-attention speeds up Qwen3.5 on a GPU.
+- **Job 1, stopped on purpose.** Launch to training took about 5 minutes: image pull, 19.3 GB of weights, model load. Training ran at about 5 seconds per optimizer step of 16 rows, so the 125 steps take about 11 minutes. flash-linear-attention was used; no fallback warning appeared. The job was stopped at step 96, right after Lanius's first copy, which held the step-26 checkpoint: the step-91 checkpoint was renamed into place seconds after the copy was taken. 704 billable seconds, EUR 0.12.
+- **Job 2, the same script with `--resume` and job 1's link.** It downloaded the copy, resumed at step 26 and finished all 125 steps, final training loss 0.876. Its per-step losses agreed with job 1's within 0.002 at the same steps, so data order and schedule carried over. The adapter is 205 MB; with two checkpoints the `output.tar` is 1.4 GB. 849 billable seconds, EUR 0.15.
+
+A run without the stop should bill about 17 minutes: about EUR 0.21 on spot, or EUR 0.52 on demand (L40S at EUR 1.85 per hour). The two job records show EUR 0.12 and EUR 0.15, while the account balance fell by EUR 0.32.
+
+Not tested: a real spot eviction (the stop stood in for it), peak GPU memory (not logged), `--4bit`, `--packing`, `--eval-fraction`, and every model except Qwen3.5-9B. The sample answer starts with Qwen3.5's visible reasoning, because `--sample` does not turn thinking off.
+
+Before that, on a laptop CPU: SmolLM2-135M-Instruct covered training, checkpoints, `--sample`, the runtime cap, SIGTERM and `--resume`.
 
 ### Build
 
