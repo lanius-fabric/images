@@ -7,7 +7,7 @@
 #
 # The example trains on 2,000 rows of yahma/alpaca-cleaned (CC BY 4.0).
 # Replace --dataset with your own: a Hugging Face dataset id, or an https
-# link to a .jsonl, .json, .csv or .parquet file. Rows need one of
+# link to a .jsonl, .json, .csv, .parquet or .txt file. Rows need one of
 #   messages               [{"role": "user", "content": ...}, ...]
 #   prompt + completion    loss only on the completion
 #   instruction + output   Alpaca layout; input is optional
@@ -22,8 +22,8 @@
 #
 # Every 10 minutes a checkpoint lands in checkpoints/; Lanius copies the
 # output directory on the same rhythm. If the job stops early, launch
-# it again with --resume and the output.tar download link of the old job;
-# training after the newest copied checkpoint is lost.
+# it again with --resume and the https:// output.tar download link of the old job;
+# training after the newest copied checkpoint is lost. Resume only from your own jobs.
 #
 # Stops itself after this many seconds and saves first; 0 disables it.
 export LANIUS_MAX_RUNTIME=14400

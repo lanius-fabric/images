@@ -217,6 +217,8 @@ Lanius keeps the newest copy of the output directory when a job stops early: the
 
 The runtime cap saves a checkpoint before the job ends. Stopping a job on Lanius does not: it deletes the machine without signalling the container, so the last 10-minute copy is what remains. Outside Lanius, a SIGTERM saves first. The job page signs a new download link on every request, valid for 15 minutes; copy it right before the relaunch. Lanius keeps a stopped job's output for 24 hours and other jobs' for 7 days.
 
+`--resume` accepts only `https://` links (or a local tar file / directory), blocks redirects to non-`https://` or non-public addresses, caps downloads and extracted archives at 20 GiB and 10,000 entries, and rejects symlinks/hardlinks and special files. Only resume from checkpoints you trust. Query strings and credentials in URLs are stripped before writing logs or `run.json`.
+
 ### Your data comes from a link
 
 Lanius has no upload for inputs yet. `--dataset` takes a Hugging Face dataset id, or an https link to a `.jsonl`, `.json`, `.csv`, `.parquet` or `.txt` file. Rows need one of these layouts:
@@ -241,9 +243,9 @@ The Alpha Terms forbid personal data in jobs. A private dataset on the Hub needs
 - `--4bit`: QLoRA, the base model's weights loaded in 4 bit instead of 16, which needs less GPU memory and trains more slowly
 - `--packing`: packs short rows into full-length ones, faster on datasets of short rows
 - `--eval-fraction`: holds out a share of rows and reports their loss at every checkpoint
-- `--save-minutes`, `--keep`: checkpoint rhythm and how many stay in the output
+- `--save-minutes`, `--keep`: checkpoint rhythm (`>= 1`) and how many stay in the output (`>= 1`)
 - `--sample "..."`: a prompt the trained model answers at the end, repeatable
-- `--set KEY=VALUE`: any other field of TRL's [SFTConfig](https://huggingface.co/docs/trl/sft_trainer), e.g. `--set lr_scheduler_type=constant`
+- `--set KEY=VALUE`: other safe fields of TRL's [SFTConfig](https://huggingface.co/docs/trl/sft_trainer), e.g. `--set lr_scheduler_type=constant` (keys that override output, checkpoint, hub upload/token, `model_init_kwargs`, `report_to`, or worker settings are blocked)
 
 ### Settings
 
@@ -274,7 +276,7 @@ Before that, on a laptop CPU: SmolLM2-135M-Instruct covered training, checkpoint
 
 ### Build
 
-`lora-train/build.sh [IMAGE]` appends one layer to PyTorch's image inside the registry with crane, like the vllm-serve build. It needs `crane`, `uv`, and `gh` with `write:packages`. The layer holds `lanius-train` and the packages pinned in `lora-train/requirements.txt`, installed to `/opt/lanius/python`, which is on `PYTHONPATH`. The pins cover only what the base image lacks, so PyTorch and its CUDA libraries stay the base's own. `lora-train/lock.sh` regenerates the pins from `requirements.in` against the base image. The **build** workflow builds this image too: pick `lora-train` as its target.
+`lora-train/build.sh [IMAGE]` appends one layer to PyTorch's digest-pinned image inside the registry with crane, like the vllm-serve build. It needs `crane`, `uv`, and `gh` with `write:packages`. It stages and validates the mutated manifest before attaching the target tag, and refuses to overwrite an existing tag unless `LANIUS_ALLOW_OVERWRITE=1`. The layer holds `lanius-train` and the binary wheels pinned in `lora-train/requirements.txt`, installed to `/opt/lanius/python`, which is on `PYTHONPATH`. The pins cover only what the base image lacks, so PyTorch and its CUDA libraries stay the base's own. `lora-train/lock.sh` regenerates the pins from `requirements.in` against the base image. The **build** workflow builds this image too: pick `lora-train` as its target.
 
 ## License
 
