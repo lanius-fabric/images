@@ -22,12 +22,21 @@ permissions:
   packages: write
 jobs:
   build:
-    # build.sh uses macOS tar and shasum flags.
-    runs-on: macos-latest
+    # Two runs in a row got no macOS runner (2026-12-23).
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # build.sh uses the flags of bsdtar, which is macOS's tar.
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libarchive-tools
+          mkdir -p "$RUNNER_TEMP/bin"
+          ln -s "$(command -v bsdtar)" "$RUNNER_TEMP/bin/tar"
       # uv: lora-train/build.sh fetches its Python wheels with it.
-      - run: brew install crane uv
+      - run: /home/linuxbrew/.linuxbrew/bin/brew install crane uv
+      - run: |
+          echo "/home/linuxbrew/.linuxbrew/bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       # Inputs go through env, so their text is never parsed as shell.
       - run: sh "$TARGET/build.sh" ${IMAGE:+"$IMAGE"}
         env:
