@@ -1,0 +1,70 @@
+#!/bin/sh
+# lanius-qwen3-tts [design|preset] [VLLM_ARGS...]
+# Serves Qwen3-TTS 1.7B, a text-to-speech model, on one GPU.
+#   design  the request describes the voice in words (default)
+#   preset  the request names one of the model's nine built-in voices
+# Checks the GPU, then hands over to lanius-serve. VLLM_ARGS come last,
+# so they win over the settings chosen here.
+set -eu
+
+DESIGN_MODEL=Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign
+DESIGN_REVISION=5ecdb67327fd37bb2e042aab12ff7391903235d3
+PRESET_MODEL=Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice
+PRESET_REVISION=0c0e3051f131929182e2c023b9537f8b1c68adfe
+
+# Lies below what 20 GB cards report and above every 16 GB card. The two
+# model parts each reserve 30 % of the card, too little on 16 GB.
+MIN_MIB=19000
+# First generation with 16-bit bfloat math in hardware: Ampere.
+MIN_COMPUTE_CAP=80
+
+die() { echo "lanius-qwen3-tts: $*" >&2; exit 2; }
+
+MODE=design
+case "${1:-}" in
+  -h|--help)
+    cat >&2 <<'EOT'
+usage: lanius-qwen3-tts [design|preset] [VLLM_ARGS...]
+
+  design  the request describes the voice in words (default)
+  preset  the request names one of nine built-in voices
+
+Any `vllm serve` flag can follow and wins over the choice made here.
+EOT
+    exit 2 ;;
+  design|preset) MODE=$1; shift ;;
+  ""|-*) ;;
+  *) die "unknown mode '$1'; use design or preset" ;;
+esac
+
+# nvidia-smi, not torch: a CUDA call here could fail on an older driver,
+# before lanius-serve turns on CUDA compatibility.
+GPUS=$(nvidia-smi --query-gpu=memory.total,compute_cap --format=csv,noheader,nounits) \
+  || die "nvidia-smi found no usable GPU"
+# The model runs on the first card: "count mib cap", cap 0 when not reported.
+SUMMARY=$(printf '%s\n' "$GPUS" | awk -F', *' '
+  $1 ~ /^[0-9]+$/ {
+    n++
+    if (n == 1) { mib = $1 + 0; if (split($2, v, ".") == 2) cap = v[1] * 10 + v[2] }
+  }
+  END { print n + 0, mib + 0, cap + 0 }')
+COUNT=${SUMMARY%% *}
+CAP=${SUMMARY##* }
+MIB=${SUMMARY#* }
+MIB=${MIB% *}
+
+[ "$COUNT" -gt 0 ] || die "nvidia-smi reported no GPU memory: $GPUS"
+[ "$MIB" -ge "$MIN_MIB" ] || die "GPU has $MIB MiB; pick a card with 20 GB or more, such as an L4"
+[ "$CAP" -eq 0 ] || [ "$CAP" -ge "$MIN_COMPUTE_CAP" ] \
+  || die "GPU is older than Ampere (compute capability below 8.0); pick an L4, A100 or newer"
+[ "$COUNT" -eq 1 ] || echo "lanius-qwen3-tts: only the first of $COUNT GPUs is used; a single-card machine is cheaper" >&2
+
+if [ "$MODE" = design ]; then
+  MODEL=$DESIGN_MODEL REVISION=$DESIGN_REVISION
+else
+  MODEL=$PRESET_MODEL REVISION=$PRESET_REVISION
+fi
+
+echo "lanius-qwen3-tts: mode $MODE, $MIB MiB GPU" >&2
+# --omni selects vLLM-Omni, which brings its own settings for this model.
+exec lanius-serve "$MODEL" --omni --revision "$REVISION" "$@"

@@ -187,6 +187,54 @@ The machine needs about 60 GB of free disk. The weights are under Apache 2.0, an
 
 `vllm-serve-muse-glimmer/build.sh [IMAGE]` needs `crane`, and `gh` with `write:packages`. It takes the shared helpers from `vllm-serve/`, so a change there reaches this image on its next build. The **build** workflow builds it too: pick `vllm-serve-muse-glimmer` as its target.
 
+## vllm-serve-qwen3-tts
+
+`ghcr.io/lanius-fabric/vllm-serve-qwen3-tts:0.1` turns text into speech with Alibaba's Qwen3-TTS 1.7B. You describe a voice in words, and the model reads your text in it. API key, settings and `LANIUS-READY` line are the same as for vllm-serve.
+
+### It has not run on a GPU yet
+
+The helper's GPU checks and settings were tested on a laptop with simulated cards. Start-up, memory use and speed on a real card are unmeasured.
+
+### It starts without a script
+
+Set the image, leave **Script** empty, pick a single GPU with 20 GB or more and launch. To change a setting, paste [`templates/qwen3-tts-1.7b-20gb-and-up.sh`](templates/qwen3-tts-1.7b-20gb-and-up.sh) and edit it.
+
+### Describe the voice in the request
+
+```sh
+curl https://<machine ip>/v1/audio/speech \
+  -H "Authorization: Bearer <api key>" -H "Content-Type: application/json" \
+  -d '{"input": "Hello from a GPU in Europe.", "language": "English",
+       "instructions": "A calm woman in her forties, slightly hoarse", "seed": 7}' \
+  -o hello.wav
+```
+
+- `input`: the text to read
+- `instructions`: the voice, in up to 500 characters; `--tts-max-instructions-length N` raises the limit
+- `language`: Chinese, English, Japanese, Korean, German, French, Russian, Portuguese, Spanish or Italian; without it the model decides
+- `response_format`: `wav` (default), `mp3`, `flac`, `opus` or `pcm`
+- `seed`: a fixed number makes the same request return the same audio
+
+The model samples, so two requests with the same description can sound like two different people. For one voice throughout, send the whole text in one request. A response with the header `X-Audio-Truncated: true` stopped before the end of the text.
+
+vLLM-Omni's [speech API](https://github.com/vllm-project/vllm-omni/blob/v0.34.0/docs/serving/speech_api.md) lists all fields, including streaming.
+
+### Built-in voices are the other mode
+
+`exec lanius-qwen3-tts preset` serves the CustomVoice model instead. Requests then name one of its nine voices in `voice`, and `instructions` is optional and steers the delivery. `GET /v1/audio/voices` lists the names. One job serves one mode.
+
+### Small, old and extra cards
+
+The helper stops before the download on a card with less than 20 GB, or older than the Ampere generation of 2020. On a machine with several cards it uses only the first.
+
+### Before you use it
+
+The weights are about 4.5 GB, under Apache 2.0. Tell listeners that a voice is generated where the law or the platform asks for it.
+
+### It is built like the other images
+
+The base is vLLM-Omni 0.34.0, vLLM's build for speech models. `vllm-serve-qwen3-tts/build.sh [IMAGE]` needs `crane`, and `gh` with `write:packages`. It takes the shared helpers from `vllm-serve/`, so a change there reaches this image on its next build. The **build** workflow builds it too: pick `vllm-serve-qwen3-tts` as its target.
+
 ## lora-train
 
 `ghcr.io/lanius-fabric/lora-train:0.1` trains a LoRA adapter for a Hugging Face language model on one GPU. A LoRA adapter is a small set of extra weights, tens to hundreds of MB, that changes how the base model answers without changing the base model itself. The image is PyTorch's official CUDA image plus Hugging Face's training libraries (transformers, TRL, PEFT) and one helper, `lanius-train`.

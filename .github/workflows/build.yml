@@ -11,6 +11,7 @@ on:
           - vllm-serve
           - vllm-serve-mistral5
           - vllm-serve-muse-glimmer
+          - vllm-serve-qwen3-tts
           - lora-train
         default: vllm-serve
       image:
