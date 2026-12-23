@@ -204,11 +204,13 @@ Set the image, leave **Script** empty, pick a single GPU with 20 GB or more and 
 ```sh
 curl https://<machine ip>/v1/audio/speech \
   -H "Authorization: Bearer <api key>" -H "Content-Type: application/json" \
-  -d '{"input": "Hello from a GPU in Europe.", "language": "English",
+  -d '{"task_type": "VoiceDesign",
+       "input": "Hello from a GPU in Europe.", "language": "English",
        "instructions": "A calm woman in her forties, slightly hoarse", "seed": 7}' \
   -o hello.wav
 ```
 
+- `task_type`: must be `VoiceDesign` in this mode; without it the server refuses the request
 - `input`: the text to read
 - `instructions`: the voice, in up to 500 characters; `--tts-max-instructions-length N` raises the limit
 - `language`: Chinese, English, Japanese, Korean, German, French, Russian, Portuguese, Spanish or Italian; without it the model decides
@@ -221,7 +223,7 @@ vLLM-Omni's [speech API](https://github.com/vllm-project/vllm-omni/blob/v0.34.0/
 
 ### Built-in voices are the other mode
 
-`exec lanius-qwen3-tts preset` serves the CustomVoice model instead. Requests then name one of its nine voices in `voice`, and `instructions` is optional and steers the delivery. `GET /v1/audio/voices` lists the names. One job serves one mode.
+`exec lanius-qwen3-tts preset` serves the CustomVoice model instead. Requests then leave out `task_type` and name one of its nine voices in `voice`, and `instructions` is optional and steers the delivery. `GET /v1/audio/voices` lists the names. One job serves one mode.
 
 ### Small, old and extra cards
 

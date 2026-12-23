@@ -7,7 +7,8 @@
 # Then ask for speech; "instructions" describes the voice you want:
 #   curl https://<machine ip>/v1/audio/speech \
 #     -H "Authorization: Bearer <key>" -H "Content-Type: application/json" \
-#     -d '{"input": "Hello from a GPU in Europe.", "language": "English",
+#     -d '{"task_type": "VoiceDesign",
+#          "input": "Hello from a GPU in Europe.", "language": "English",
 #          "instructions": "A calm woman in her forties, slightly hoarse",
 #          "seed": 7}' -o hello.wav
 #
