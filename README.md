@@ -263,10 +263,10 @@ The runtime cap is on by default because a forgotten job keeps billing. It ends 
 
 On 2026-12-23 the template ran on Lanius on a spot L40S ×1 (48 GB) at Verda FIN-02, EUR 0.7386 per hour, in two jobs:
 
-- **Job 1, stopped on purpose.** Launch to training took about 5 minutes: image pull, 19.3 GB of weights, model load. Training ran at about 5 seconds per optimizer step of 16 rows, so the 125 steps take about 11 minutes. flash-linear-attention was used; no fallback warning appeared. The job was stopped at step 96, right after Lanius's first copy, which held the step-26 checkpoint: the step-91 checkpoint was renamed into place seconds after the copy was taken. 704 billable seconds, EUR 0.12.
-- **Job 2, the same script with `--resume` and job 1's link.** It downloaded the copy, resumed at step 26 and finished all 125 steps, final training loss 0.876. Its per-step losses agreed with job 1's within 0.002 at the same steps, so data order and schedule carried over. The adapter is 205 MB; with two checkpoints the `output.tar` is 1.4 GB. 849 billable seconds, EUR 0.15.
+- **Job 1, stopped on purpose.** The first training step came about 7 minutes after launch, after the image pull, 19.3 GB of weights, model load and tokenizing. Training then ran at about 2.8 seconds per optimizer step of 16 rows, so the 125 steps take about 6 minutes. flash-linear-attention was used; no fallback warning appeared. The job was stopped at step 96, right after Lanius's first copy, which held the step-26 checkpoint: the step-91 checkpoint was renamed into place seconds after the copy was taken. 704 billable seconds, EUR 0.12.
+- **Job 2, the same script with `--resume` and job 1's link.** It downloaded the copy, resumed at step 26 and finished all 125 steps, final training loss 0.876. At the 77 steps both jobs ran, the losses differed by at most 0.0044, 0.0009 on average, so data order and schedule carried over. The adapter is 205 MB; with two checkpoints the `output.tar` is 1.4 GB. 849 billable seconds, EUR 0.15.
 
-A run without the stop should bill about 17 minutes: about EUR 0.21 on spot, or EUR 0.52 on demand (L40S at EUR 1.85 per hour). The two job records show EUR 0.12 and EUR 0.15, while the account balance fell by EUR 0.32.
+A run without the stop should bill about 15 minutes: about EUR 0.19 on spot, or EUR 0.47 on demand (L40S at EUR 1.85 per hour). The two job records show EUR 0.12 and EUR 0.15, while the account balance fell by EUR 0.32.
 
 Not tested: a real spot eviction (the stop stood in for it), peak GPU memory (not logged), `--4bit`, `--packing`, `--eval-fraction`, and every model except Qwen3.5-9B. The sample answer starts with Qwen3.5's visible reasoning, because `--sample` does not turn thinking off.
 
